@@ -2,6 +2,7 @@
 // Node 18+, no dependencies. Run:  POLYGON_KEY=xxx NTFY_TOPIC=your-secret-topic node signal-bot.mjs
 // Phone: install the free "ntfy" app and subscribe to the same topic name.
 import fs from 'node:fs';
+import {execSync} from 'node:child_process';
 
 const env = process.env;
 const CFG = {
@@ -233,10 +234,11 @@ async function tick(){const {hm,weekday}=etParts();if(!weekday)return;const d=to
     await push('GOOD MORNING',`Bot is on. Watching ${CFG.watch.length} tickers on ${CFG.tf} charts.\nToday's rules: max ${CFG.maxT} trades, stop after ${CFG.maxL} losses.\nBias: ${lines.join(', ')}\nNo alert = no trade.`,true)}
   if(hm>='16:05'&&hm<'16:30'&&!st.sent['eod'+d]){st.sent['eod'+d]=1;saveSt();const L=plans(),tot=L.filter(p=>p.r!=null).reduce((a,p)=>a+p.r,0);
     await push('MARKET CLOSED',L.length?`Today: ${L.length} trades\n${L.map(p=>`${p.tk} ${p.r==null?'still open':(p.r>0?'+':'')+p.r+'R'}`).join('\n')}\nTotal: ${tot>=0?'+':''}${tot.toFixed(2)}R`:'No trades today. Waiting was the right call.',true)}
-  if(hm>='08:00'&&hm<'09:26'){try{await scanPremarket()}catch(e){console.error('Premarket',e.message)}}
+  const scanDue=Date.now()-(st.lastScan||0)>=4*60000;if(scanDue&&hm>='08:00'&&hm<'16:10')st.lastScan=Date.now();
+  if(scanDue&&hm>='08:00'&&hm<'09:26'){try{await scanPremarket()}catch(e){console.error('Premarket',e.message)}}
   if(hm<'09:30'||hm>='16:00')return;
-  if(hm>='09:35'&&hm<'16:00'){try{await scanMovers()}catch(e){console.error('Movers',e.message)}}
-  if(CFG.uoa&&hm>='09:45'&&hm<'16:10'){try{await scanUOA()}catch(e){console.error('UOA',e.message)}}
+  if(scanDue&&hm>='09:35'&&hm<'16:00'){try{await scanMovers()}catch(e){console.error('Movers',e.message)}}
+  if(scanDue&&CFG.uoa&&hm>='09:45'&&hm<'16:10'){try{await scanUOA()}catch(e){console.error('UOA',e.message)}}
   const step=TF[CFG.tf].min*60000,bucket=CFG.tf==='1D'?(hm>='09:31'?d:-1):Math.floor((Date.now()-20000)/step);
   const newBar=bucket!==st.lastBucket&&bucket!==-1;
   const openTk=new Set(plans().filter(p=>p.st!=='closed').map(p=>p.tk));
@@ -267,6 +269,14 @@ if(process.argv.includes('--premarket')){const n=await scanPremarket();console.l
 if(!CFG.key){console.error('Set POLYGON_KEY');process.exit(1)}
 if(process.argv.includes('--movers')){const n=await scanMovers();console.log('Mover alerts sent:',n);process.exit(0)}
 if(process.argv.includes('--uoa')){const n=await scanUOA();console.log('UOA alerts sent:',n);process.exit(0)}
+function gitSave(){try{execSync('git add signal-bot-state.json && (git diff --cached --quiet || git commit -qm "bot state") && git pull -q --rebase && git push -q',{stdio:'ignore'})}catch(e){console.error('git save failed')}}
+if(process.argv.includes('--loop')){// one run covers the whole session: checks every minute, saves state every 5 min
+  try{execSync('git config user.name "signal-bot" && git config user.email "signal-bot@users.noreply.github.com"')}catch(e){}
+  const end=Date.now()+5.75*3600e3;let lastSave=Date.now();console.log('All-day mode until',new Date(end).toISOString());
+  while(Date.now()<end){const{hm,weekday}=etParts();if(!weekday||hm>='16:35')break;
+    try{await tick()}catch(e){console.error(e)}saveSt();if(Date.now()-lastSave>5*60000){gitSave();lastSave=Date.now()}
+    await sleep(60000-(Date.now()%60000)+2000)}
+  saveSt();gitSave();process.exit(0)}
 if(process.argv.includes('--once')){await tick();saveSt();process.exit(0)}// GitHub Actions mode
 if(!CFG.topic&&!CFG.dry)console.warn('NTFY_TOPIC not set: alerts print to console only');
 console.log(`Signal bot: ${CFG.watch.join(',')} on ${CFG.tf}, min score ${CFG.min}. Checking every minute during market hours (ET).`);
