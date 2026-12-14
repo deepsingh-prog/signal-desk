@@ -25,6 +25,8 @@ jobs:
         env:
           POLYGON_KEY: ${{ secrets.POLYGON_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+                    ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
+          ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
           WATCHLIST: ${{ vars.WATCHLIST }}
           TF: ${{ vars.TF }}
           MIN_SCORE: ${{ vars.MIN_SCORE }}
