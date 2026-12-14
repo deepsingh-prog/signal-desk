@@ -24,6 +24,11 @@ const CFG = {
   uoaPrem: +(env.UOA_MIN_PREMIUM || 250000),
   uoaDte: +(env.UOA_MAX_DTE || 45),
   uoaMax: +(env.UOA_MAX_PER_TICKER || 3),
+  // Market movers: pumping / dumping stocks incl. penny stocks (free Alpaca screener + FINRA short volume)
+  alpKey: env.ALPACA_KEY || '', alpSecret: env.ALPACA_SECRET || '',
+  movPct: +(env.MOVER_MIN_PCT || 15),
+  movMinPrice: +(env.MOVER_MIN_PRICE || 0.5),
+  movMinVol: +(env.MOVER_MIN_AVG_VOLUME || 300000),
 };
 const S = { min: CFG.min };
 const TF = { '5m': { min: 5, days: 10, mult: 5, span: 'minute', swing: false }, '15m': { min: 15, days: 20, mult: 15, span: 'minute', swing: false }, '1h': { min: 60, days: 60, mult: 1, span: 'hour', swing: true }, '1D': { min: 1440, days: 420, mult: 1, span: 'day', swing: true } };
@@ -107,7 +112,7 @@ const saveSt=()=>{try{fs.writeFileSync(CFG.state,JSON.stringify(st))}catch(e){co
 const today=()=>ymd(new Date()),plans=()=>(st.days[today()]=st.days[today()]||[]);
 const f2=x=>(+x).toFixed(2);
 async function push(title,msg,up){const line=`[${new Date().toLocaleTimeString('en-US',{timeZone:'America/New_York'})} ET] ${title}: ${msg}`;console.log(line);
-  if(CFG.dry||!CFG.topic)return;try{await fetch('https://ntfy.sh/'+encodeURIComponent(CFG.topic),{method:'POST',body:msg,headers:{Title:title,Priority:'urgent',Tags:/^UNUSUAL/.test(title)?'fire':/^BUY/.test(title)?'green_circle':/^SELL HALF/.test(title)?'moneybag':/^SELL/.test(title)?'red_circle':'no_entry'}})}catch(e){console.error('push failed',e.message)}}
+  if(CFG.dry||!CFG.topic)return;try{await fetch('https://ntfy.sh/'+encodeURIComponent(CFG.topic),{method:'POST',body:msg,headers:{Title:title,Priority:'urgent',Tags:/^PUMPING/.test(title)?'rocket':/^DUMPING/.test(title)?'chart_with_downwards_trend':/^UNUSUAL/.test(title)?'fire':/^BUY/.test(title)?'green_circle':/^SELL HALF/.test(title)?'moneybag':/^SELL/.test(title)?'red_circle':'no_entry'}})}catch(e){console.error('push failed',e.message)}}
 const gate=()=>{const L=plans(),losses=L.filter(p=>p.r!=null&&p.r<0).length;return{L,losses,locked:L.length>=CFG.maxT||losses>=CFG.maxL}};
 async function exitPlan(p,px,why,r){const part=p.st==='t1'?'the rest':'the full position';p.st='closed';p.exit=px;p.why=why;
   if(r!=null)p.r=r;else{const m=(px-p.entry)*p.dir/Math.abs(p.entry-p.stop);p.r=Math.round((p.half?.5+m/2:m)*100)/100}
@@ -159,6 +164,40 @@ async function scanUOA(){const d=today();st.uoa=st.uoa||{};let sent=0;
     catch(e){console.error('UOA',tk,e.message)}}
   for(const k of Object.keys(st.uoa))if(!k.startsWith(d))delete st.uoa[k];saveSt();return sent}
 
+/* ---------- market movers: pumping / dumping ---------- */
+async function alp(path,q={}){const u=new URL('https://data.alpaca.markets'+path);Object.entries(q).forEach(([k,v])=>u.searchParams.set(k,v));
+  const r=await fetch(u,{headers:{'APCA-API-KEY-ID':CFG.alpKey,'APCA-API-SECRET-KEY':CFG.alpSecret}});if(!r.ok)throw new Error(`Alpaca ${r.status} ${(await r.text()).slice(0,140)}`);return r.json()}
+async function finraShort(){// previous trading day's FINRA consolidated short volume (free public file)
+  for(let back=1;back<=5;back++){const d=new Date(Date.now()-back*864e5),key=d.toLocaleDateString('en-CA',{timeZone:'America/New_York'}).replace(/-/g,'');
+    try{const r=await fetch(`https://cdn.finra.org/equity/regsho/daily/CNMSshvol${key}.txt`);if(!r.ok)continue;const m=new Map();
+      for(const ln of (await r.text()).split('\n').slice(1)){const f=ln.split('|');if(f.length>=5&&+f[4]>0)m.set(f[1],{pct:100*(+f[2])/(+f[4]),day:key})}if(m.size)return m}catch(e){}}
+  return new Map()}
+const fmtVol=x=>x>=1e9?(x/1e9).toFixed(1)+'B':x>=1e6?(x/1e6).toFixed(1)+'M':x>=1e3?Math.round(x/1e3)+'K':String(x);
+function moverMsg(m){const L=[];L.push(`Price $${m.price<1?m.price.toFixed(4):m.price.toFixed(2)}${m.price<5?' (penny stock)':''} · ${m.pct>0?'up':'down'} $${Math.abs(m.change).toFixed(2)} today`);
+  if(m.vol)L.push(`Volume ${fmtVol(m.vol)} today${m.avg?` (${(m.vol/m.avg).toFixed(1)}x normal)`:''}`);else if(m.avg)L.push(`Normal daily volume ${fmtVol(m.avg)}`);
+  if(m.short)L.push(`Short volume (${m.short.day.slice(4,6)}/${m.short.day.slice(6)}): ${m.short.pct.toFixed(0)}% of trades${m.short.pct>=60?' (heavy shorting)':m.short.pct<=30?' (light shorting)':''}`);
+  if(m.opt)L.push(`Unusual options: ${fmtExp(m.opt.exp)} $${m.opt.K} ${m.opt.call?'Call':'Put'}, vol ${m.opt.vol.toLocaleString()} vs OI ${m.opt.oi.toLocaleString()}, ~${money(m.opt.prem)} (${m.opt.side})`);
+  if(m.pct>0&&m.short&&m.short.pct>=60)L.push('Possible short squeeze: price ripping while shorting is heavy.');
+  L.push(m.price<5?'Caution: penny stocks can reverse 30-50% in minutes. Not a buy signal.':'Not a buy signal by itself. Check news and the chart.');
+  return L.join('\n')}
+async function scanMovers(){if(!CFG.alpKey)return 0;const d=today();st.mov=st.mov||{};
+  const[mv,ma]=await Promise.all([alp('/v1beta1/screener/stocks/movers',{top:50}),alp('/v1beta1/screener/stocks/most-actives',{by:'volume',top:100}).catch(()=>({most_actives:[]}))]);
+  const volMap=new Map((ma.most_actives||[]).map(x=>[x.symbol,x.volume]));
+  const cands=[...(mv.gainers||[]),...(mv.losers||[])].filter(x=>Math.abs(x.percent_change)>=CFG.movPct&&x.price>=CFG.movMinPrice);
+  const fresh=cands.filter(x=>{const k=d+'|'+x.symbol+'|'+Math.sign(x.percent_change),p=st.mov[k];return p==null||Math.abs(x.percent_change)>=Math.abs(p)+15});
+  if(!fresh.length)return 0;
+  let avg={};try{const end=new Date(Date.now()-864e5).toISOString().slice(0,10),start=new Date(Date.now()-45*864e5).toISOString().slice(0,10);
+    const b=await alp('/v2/stocks/bars',{symbols:fresh.map(x=>x.symbol).join(','),timeframe:'1Day',start,end,limit:10000,adjustment:'split',feed:'sip'});
+    for(const[sym,arr]of Object.entries(b.bars||{})){const v=arr.slice(-20).map(x=>x.v);if(v.length)avg[sym]=v.reduce((a,c)=>a+c,0)/v.length}}catch(e){console.error('bars',e.message)}
+  const shorts=await finraShort();let sent=0;
+  for(const x of fresh.sort((a,b)=>Math.abs(b.percent_change)-Math.abs(a.percent_change)).slice(0,8)){
+    const m={sym:x.symbol,pct:x.percent_change,price:x.price,change:x.change,vol:volMap.get(x.symbol)||0,avg:avg[x.symbol]||0,short:shorts.get(x.symbol)};
+    if(m.avg&&m.avg<CFG.movMinVol&&m.vol<1e6)continue;// skip illiquid junk
+    if(CFG.key&&m.price>=2){try{const{px,rows}=await chainAll(m.sym);const h=uoaHits(m.sym,px,rows).filter(h=>m.pct>0?h.call:!h.call)[0]||uoaHits(m.sym,px,rows)[0];if(h)m.opt=h}catch(e){}}
+    st.mov[d+'|'+m.sym+'|'+Math.sign(m.pct)]=m.pct;sent++;
+    await push(`${m.pct>0?'PUMPING':'DUMPING'} ${m.sym} ${m.pct>0?'+':''}${m.pct.toFixed(1)}%`,moverMsg(m),m.pct>0)}
+  for(const k of Object.keys(st.mov))if(!k.startsWith(d))delete st.mov[k];saveSt();return sent}
+
 /* ---------- schedule ---------- */
 const etParts=()=>{const d=new Date(),wd=d.toLocaleDateString('en-US',{timeZone:'America/New_York',weekday:'short'}),hm=d.toLocaleTimeString('en-GB',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit'});return{wd,hm,weekday:!['Sat','Sun'].includes(wd)}};
 const cache=new Map();
@@ -169,6 +208,7 @@ async function tick(){const {hm,weekday}=etParts();if(!weekday)return;const d=to
   if(hm>='16:05'&&hm<'16:30'&&!st.sent['eod'+d]){st.sent['eod'+d]=1;saveSt();const L=plans(),tot=L.filter(p=>p.r!=null).reduce((a,p)=>a+p.r,0);
     await push('MARKET CLOSED',L.length?`Today: ${L.length} trades\n${L.map(p=>`${p.tk} ${p.r==null?'still open':(p.r>0?'+':'')+p.r+'R'}`).join('\n')}\nTotal: ${tot>=0?'+':''}${tot.toFixed(2)}R`:'No trades today. Waiting was the right call.',true)}
   if(hm<'09:30'||hm>='16:00')return;
+  if(hm>='09:35'&&hm<'16:00'){try{await scanMovers()}catch(e){console.error('Movers',e.message)}}
   if(CFG.uoa&&hm>='09:45'&&hm<'16:10'){try{await scanUOA()}catch(e){console.error('UOA',e.message)}}
   const step=TF[CFG.tf].min*60000,bucket=CFG.tf==='1D'?(hm>='09:31'?d:-1):Math.floor((Date.now()-20000)/step);
   const newBar=bucket!==st.lastBucket&&bucket!==-1;
@@ -186,10 +226,12 @@ if(process.argv.includes('--test')){let x=7;const rnd=()=>{x=(x*16807)%214748364
   const fake=[{details:{ticker:'O:NVDA261226C00190000',contract_type:'call',strike_price:190,expiration_date:'2026-12-26'},day:{volume:12400,vwap:2.5},open_interest:3100,last_quote:{bid:2.45,ask:2.55},last_trade:{price:2.55},implied_volatility:.48,greeks:{delta:.42}},
     {details:{ticker:'O:NVDA261226P00170000',contract_type:'put',strike_price:170,expiration_date:'2026-12-26'},day:{volume:900,vwap:1.1},open_interest:5000}];
   const hs=uoaHits('NVDA',186.2,fake,Date.UTC(2026,11,15,17));console.log('UOA hits',hs.length);if(hs[0])console.log(uoaMsg(hs[0]));
+  console.log('---');console.log(moverMsg({sym:'ABCD',pct:48.2,price:2.31,change:.75,vol:85.2e6,avg:6.9e6,short:{pct:63,day:'20261211'},opt:null}));
   const r=analyze(B,false);console.log('signals',r.sigs.length,'last',r.sigs.at(-1)&&{dir:r.sigs.at(-1).dir,kind:r.sigs.at(-1).kind,score:r.sigs.at(-1).score},'now',r.now);process.exit(0)}
 
 if(process.argv.includes('--ping')){await push('TEST ALERT','Signal bot is connected.\nYour BUY and SELL alerts will show up here.',true);process.exit(0)}
 if(!CFG.key){console.error('Set POLYGON_KEY');process.exit(1)}
+if(process.argv.includes('--movers')){const n=await scanMovers();console.log('Mover alerts sent:',n);process.exit(0)}
 if(process.argv.includes('--uoa')){const n=await scanUOA();console.log('UOA alerts sent:',n);process.exit(0)}
 if(process.argv.includes('--once')){await tick();saveSt();process.exit(0)}// GitHub Actions mode
 if(!CFG.topic&&!CFG.dry)console.warn('NTFY_TOPIC not set: alerts print to console only');

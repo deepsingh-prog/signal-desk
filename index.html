@@ -330,7 +330,8 @@ const loadP=()=>{try{P=JSON.parse(localStorage.getItem(pkey())||'{}')}catch(e){P
 const saveP=()=>{try{localStorage.setItem(pkey(),JSON.stringify(P))}catch(e){}};
 const today=()=>ymd(new Date()),todays=()=>(P[today()]=P[today()]||[]);
 const gateState=()=>{const L=todays(),losses=L.filter(p=>p.r!=null&&p.r<0).length;return{L,losses,locked:L.length>=S.maxT||losses>=S.maxL}};
-function alertSig(t,s){const id=t+tf+s.t+s.dir;if(alerted.has(id)||Date.now()-s.t>TF[tf].min*60000*3)return;alerted.add(id);try{sessionStorage.setItem('sd.al',JSON.stringify([...alerted].slice(-200)))}catch(e){}
+const rth=()=>{const d=new Date(),wd=d.toLocaleDateString('en-US',{timeZone:'America/New_York',weekday:'short'}),hm=d.toLocaleTimeString('en-GB',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit'});return!['Sat','Sun'].includes(wd)&&hm>='09:30'&&hm<'16:00'};
+function alertSig(t,s){const id=t+tf+s.t+s.dir;if(alerted.has(id)||Date.now()-s.t>TF[tf].min*60000*3)return;if(live()&&!rth())return;/* no new trades outside 9:30-4:00 ET */alerted.add(id);try{sessionStorage.setItem('sd.al',JSON.stringify([...alerted].slice(-200)))}catch(e){}
   const g=gateState(),open=g.L.find(p=>p.tk===t&&p.st!=='closed');
   if(open){if(open.dir===s.dir)return;exitPlan(open,s.entry,'Opposite signal fired')}
   const nm=`${t} ${s.dir>0?'CALL':'PUT'}`;
@@ -353,8 +354,10 @@ const CK=['Checked the earnings and economic calendar for today','Account size k
 function renderToday(){const g=gateState(),L=g.L,tot=L.filter(p=>p.r!=null).reduce((a,p)=>a+p.r,0);
   const ge=$('gate');ge.className='gate '+(g.locked?'stop':'ok');ge.textContent=g.locked?`Locked for today: ${L.length} trades, ${g.losses} losses (${tot>=0?'+':''}${tot.toFixed(2)}R). Walk away.`:`Open for trading: ${L.length}/${S.maxT} trades, ${g.losses}/${S.maxL} losses, ${tot>=0?'+':''}${tot.toFixed(2)}R today${live()?'':' (demo)'}`;
   $('plans').innerHTML=L.length?L.slice().reverse().map(p=>`<div class="plan"><b class="${p.dir>0?'bull':'bear'}">${esc(p.tk)} ${p.dir>0?'CALL':'PUT'}</b> · ${esc(p.kind)} ${p.score} · ${p.st==='closed'?`closed ${p.r>0?'+':''}${p.r}R`:p.st==='t1'?'half off, stop at breakeven':'open'}<br><span class="mut">Entry ${f2(p.entry)} · stop ${f2(p.stop)} · T1 ${f2(p.t1)} · T2 ${f2(p.t2)}</span><br><span class="mut">${p.log.map(esc).join(' → ')}</span></div>`).join(''):'<p class="mut">No trades yet. Wait for an alert.</p>';
+  if(L.length)$('plans').insertAdjacentHTML('beforeend','<button id="clrT">Clear today\'s trades</button>');
   let ck={};try{ck=JSON.parse(localStorage.getItem('sd.ck.'+today())||'{}')}catch(e){}
   $('ck').innerHTML='<p class="mut" style="margin:0 0 4px;font-size:14px">Pre-market checklist</p>'+CK.map((x,i)=>`<label><input type="checkbox" data-i="${i}" ${ck[i]?'checked':''}>${esc(x)}</label>`).join('')}
+$('plans').addEventListener('click',e=>{if(e.target.id!=='clrT')return;if(e.target.dataset.ok!=='1'){e.target.dataset.ok='1';e.target.textContent='Tap again to confirm';return}P[today()]=[];saveP();lastAct=null;try{sessionStorage.removeItem('sd.last')}catch(x){}renderToday();renderNow()});
 $('ck').addEventListener('change',e=>{const i=e.target.dataset.i;let ck={};try{ck=JSON.parse(localStorage.getItem('sd.ck.'+today())||'{}')}catch(x){}ck[i]=e.target.checked;try{localStorage.setItem('sd.ck.'+today(),JSON.stringify(ck))}catch(x){}});
 
 /* ---------- pipeline ---------- */
