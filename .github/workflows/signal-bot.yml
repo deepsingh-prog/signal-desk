@@ -14,7 +14,7 @@ concurrency: signal-bot
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -25,13 +25,18 @@ jobs:
         env:
           POLYGON_KEY: ${{ secrets.POLYGON_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-                    ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
+          ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
           ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
           WATCHLIST: ${{ vars.WATCHLIST }}
           TF: ${{ vars.TF }}
           MIN_SCORE: ${{ vars.MIN_SCORE }}
           MAX_TRADES: ${{ vars.MAX_TRADES }}
           MAX_LOSSES: ${{ vars.MAX_LOSSES }}
+          UOA_WATCHLIST: ${{ vars.UOA_WATCHLIST }}
+          UOA_MIN_VOLUME: ${{ vars.UOA_MIN_VOLUME }}
+          UOA_MIN_OI: ${{ vars.UOA_MIN_OI }}
+          UOA_MIN_PREMIUM: ${{ vars.UOA_MIN_PREMIUM }}
+          MOVER_MIN_PCT: ${{ vars.MOVER_MIN_PCT }}
       - name: Save trade state
         run: |
           git config user.name "signal-bot"
