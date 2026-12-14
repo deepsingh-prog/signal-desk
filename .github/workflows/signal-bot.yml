@@ -8,20 +8,24 @@ on:
         description: 'Send a test push only'
         type: boolean
         default: false
+      allday:
+        description: 'Run all day (checks every minute until the close)'
+        type: boolean
+        default: false
 permissions:
   contents: write
 concurrency: signal-bot
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: Run bot once
-        run: node signal-bot.mjs ${{ inputs.ping && '--ping' || '--once' }}
+      - name: Run bot
+        run: node signal-bot.mjs ${{ inputs.ping && '--ping' || (inputs.allday && '--loop' || '--once') }}
         env:
           POLYGON_KEY: ${{ secrets.POLYGON_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
