@@ -74,6 +74,27 @@ body.simple .adv{display:none}body.simple #chart{height:40vh}body.simple .top{gr
 </style>
 <main class="wrap">
 <div class="now" id="now" aria-live="assertive"><div class="big">WAIT</div><div class="what">Loading…</div></div>
+<style>
+.toast{position:fixed;left:50%;top:calc(env(safe-area-inset-top) + 10px);transform:translate(-50%,-160%);transition:transform .3s;z-index:30;width:min(560px,calc(100% - 24px));border-radius:16px;padding:14px 18px;background:var(--ink);color:var(--bg);box-shadow:0 12px 40px #0007;cursor:pointer}
+.toast.show{transform:translate(-50%,0)}.toast b{font-size:20px}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+.al{border-radius:14px;background:var(--card);padding:14px 16px;margin-bottom:10px;border-left:8px solid var(--blue);cursor:pointer}
+.al.buy{border-color:var(--green)}.al.sell{border-color:var(--red)}.al.stop{border-color:var(--amber)}
+.ah{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.badge{font-size:13px;font-weight:800;padding:4px 8px;border-radius:6px;background:var(--blue);color:#fff}
+.al.buy .badge{background:var(--green)}.al.sell .badge{background:var(--red)}.al.stop .badge{background:var(--amber);color:#111}
+.al .tk{font-size:26px;font-weight:800}.al .ago{margin-left:auto;color:var(--mut);font-size:14px}
+.al .ct{font-size:21px;font-weight:800;margin-top:6px}
+.al .am{white-space:pre-line;font-size:16px;margin-top:6px}
+.al:not(.open) .am{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.al .go{margin-top:10px}
+</style>
+<div class="toast" id="toast" role="status"></div>
+<section style="border-top:0;padding-top:16px">
+  <h2>Live alerts</h2>
+  <div class="chips" id="chips"></div>
+  <div id="feed"></div>
+</section>
 <div class="top">
   <div id="chart"></div>
   <div class="sig adv" id="sig"><div class="dir">Loading…</div></div>
@@ -91,6 +112,16 @@ body.simple .adv{display:none}body.simple #chart{height:40vh}body.simple .top{gr
     <div><div class="gate ok" id="gate"></div><div id="plans"></div></div>
     <div class="ck" id="ck"></div>
   </div>
+</section>
+<style>
+.pg{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin-bottom:14px}
+.pg div{background:var(--card);border-radius:12px;padding:12px}.pg b{display:block;font-size:28px;font-weight:800;line-height:1.1}.pg span{font-size:13px;color:var(--mut)}
+.dr{display:grid;grid-template-columns:70px minmax(0,1fr) 64px;gap:8px;align-items:center;font-size:14px;margin-bottom:4px}
+.dr .tr{height:14px;background:var(--line);border-radius:7px;position:relative;overflow:hidden}.dr .tr i{position:absolute;top:0;bottom:0;border-radius:7px}
+</style>
+<section>
+  <h2>My progress</h2>
+  <div id="prog"></div>
 </section>
 
 <section class="adv">
@@ -136,7 +167,8 @@ dialog label{display:block;font-size:14px;color:var(--mut);margin:10px 0 4px}dia
   <label for="sPrem">Min sweep premium ($)</label><input id="sPrem" type="number" min="0" step="1000">
   <label for="sMaxT">Max trades per day</label><input id="sMaxT" type="number" min="1" max="20">
   <label for="sMaxL">Stop trading after this many losses</label><input id="sMaxL" type="number" min="1" max="10">
-  <label for="sNtfy">Phone push topic for the ntfy app. Pick a long random name.</label><input id="sNtfy" autocomplete="off">
+  <label for="sNtfy">Bot alerts topic (your ntfy topic name). Shows the bot's alerts live in this app.</label><input id="sNtfy" autocomplete="off">
+  <label for="sRepo">GitHub repo for your trade journal</label><input id="sRepo" autocomplete="off">
   <label for="sSw">Sweep feed (needs an options plan)</label><select id="sSw"><option value="1">On</option><option value="0">Off</option></select>
   <div class="row"><button id="notif">Enable alerts</button><button id="cancel">Cancel</button><button id="save" class="on">Save</button></div>
 </dialog>
@@ -145,7 +177,7 @@ dialog label{display:block;font-size:14px;color:var(--mut);margin:10px 0 4px}dia
 <script>
 {
 /* ---------- settings ---------- */
-const DEF={key:'',rest:'https://api.polygon.io',ws:'socket.polygon.io',wl:'SPY,QQQ,AAPL,NVDA,TSLA,AMD,META,AMZN',min:65,prem:50000,sw:'1',tf:'15m',maxT:3,maxL:2,ntfy:''};
+const DEF={key:'',rest:'https://api.polygon.io',ws:'socket.polygon.io',wl:'SPY,QQQ,AAPL,NVDA,TSLA,AMD,META,AMZN',min:65,prem:50000,sw:'1',tf:'15m',maxT:3,maxL:2,ntfy:'',repo:'deepsingh-prog/signal-desk'};
 let S={...DEF};try{S={...DEF,...JSON.parse(localStorage.getItem('sd.set')||'{}')}}catch(e){}
 const save=()=>{try{localStorage.setItem('sd.set',JSON.stringify(S))}catch(e){}};
 const $=id=>document.getElementById(id);
@@ -311,27 +343,29 @@ function beep(up){try{actx=actx||new AudioContext();const o=actx.createOscillato
 const tagOf=t=>/^BUY/.test(t)?'green_circle':/^SELL HALF/.test(t)?'moneybag':/^SELL/.test(t)?'red_circle':'no_entry';
 let lastAct=null;try{lastAct=JSON.parse(sessionStorage.getItem('sd.last')||'null')}catch(e){}
 function notify(title,msg,up){beep(up);try{if(Notification.permission==='granted')new Notification(title,{body:msg})}catch(e){}
-  if(S.ntfy&&live())fetch('https://ntfy.sh/'+encodeURIComponent(S.ntfy),{method:'POST',body:msg,headers:{Title:title,Priority:'urgent',Tags:tagOf(title)}}).catch(()=>{});
   lastAct={title,msg,t:Date.now()};try{sessionStorage.setItem('sd.last',JSON.stringify(lastAct))}catch(e){}renderNow();
   document.title='● '+title;setTimeout(()=>document.title='Signal Desk',8000)}
 let lastErr='';
 function renderNow(){const el=$('now');if(!el)return;if(lastErr&&live()){el.className='now stop';el.innerHTML=`<div class="big">DATA PROBLEM</div><div class="what">${esc(lastErr)}</div><div class="when">Tap Settings to check your key. Alerts are paused until data loads.</div>`;return}const g=gateState(),open=g.L.filter(p=>p.st!=='closed');let cls='',big='WAIT',what='No setup right now. Do nothing.\nYou\'ll get an alert when it\'s time to buy.',when='';
   const nm=p=>`${p.tk} ${p.dir>0?'CALL':'PUT'}`;
-  if(lastAct&&Date.now()-lastAct.t<15*60000){cls=/^BUY/.test(lastAct.title)?'buy':/^SELL/.test(lastAct.title)?'sell':'stop';big=lastAct.title;what=lastAct.msg;when='Alert at '+new Date(lastAct.t).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'})}
+  const la=botMode()?feed.find(a=>a.group!=='Info'):lastAct;
+  if(la&&Date.now()-la.t<15*60000){cls=/^(BUY|PUMPING|UNUSUAL CALLS)/.test(la.title)?'buy':/^(SELL|DUMPING|UNUSUAL PUTS)/.test(la.title)?'sell':'stop';big=la.title;what=la.msg;when='Alert at '+new Date(la.t).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'})}
   else if(open.length){const p=open.at(-1),B=store.get(p.tk),px=B&&B.at(-1).c;cls='hold';big='HOLD '+nm(p);
     what=(p.opt?p.opt.label+'\n':'')+(p.st==='t1'?`Half already sold.\nSell the rest when ${p.tk} hits: ${f2(p.t2)}${p.opt?` (~$${f2(p.opt.v2)})`:''}\nGet out at breakeven: ${f2(p.entry)}`:`Sell half when ${p.tk} hits: ${f2(p.t1)}${p.opt?` (~$${f2(p.opt.v1)})`:''}\nGet out if ${p.tk} hits: ${f2(p.stop)}${p.opt?` (~$${f2(p.opt.vs)})`:''}`)+(px?`\n${p.tk} now: ${f2(px)}`:'');if(open.length>1)when=`${open.length} open trades. See Today's plan.`}
   else if(g.locked){cls='stop';big='DONE FOR TODAY';what='You hit your daily limit. No more trades.\nClose the app and come back tomorrow.'}
   else{const e=Object.entries(scanData).map(([t,d])=>[t,Math.max(d.long,d.short)]).sort((a,b)=>b[1]-a[1])[0];if(e)when=`Watching ${Object.keys(scanData).length} tickers. Closest: ${e[0]} at ${e[1]}, needs ${S.min} to alert.`}
-  if(!live()){big='DEMO · '+big;when=(when?when+' ':'')+'This is sample data, not real prices. Add your Polygon key in Settings to get real alerts.'}
+  if(!live()&&!botMode()){big='DEMO · '+big;when=(when?when+' ':'')+'This is sample data, not real prices. Add your Polygon key in Settings to get real alerts.'}
   el.className='now '+cls;el.innerHTML=`<div class="big">${esc(big)}</div><div class="what">${esc(what)}</div>${when?`<div class="when">${esc(when)}</div>`:''}`}
 /* trade plans: one per ticker, managed by rules, never by feel */
 const pkey=()=>'sd.plans'+(live()?'':'.demo');let P={};
 const loadP=()=>{try{P=JSON.parse(localStorage.getItem(pkey())||'{}')}catch(e){P={}}};loadP();
 const saveP=()=>{try{localStorage.setItem(pkey(),JSON.stringify(P))}catch(e){}};
 const today=()=>ymd(new Date()),todays=()=>(P[today()]=P[today()]||[]);
-const gateState=()=>{const L=todays(),losses=L.filter(p=>p.r!=null&&p.r<0).length;return{L,losses,locked:L.length>=S.maxT||losses>=S.maxL}};
+const botMode=()=>!!S.ntfy;let BOT=null;
+const curList=()=>botMode()?((BOT&&BOT.days&&BOT.days[today()])||[]):todays();
+const gateState=()=>{const L=curList(),losses=L.filter(p=>p.r!=null&&p.r<0).length;return{L,losses,locked:L.length>=S.maxT||losses>=S.maxL}};
 const rth=()=>{const d=new Date(),wd=d.toLocaleDateString('en-US',{timeZone:'America/New_York',weekday:'short'}),hm=d.toLocaleTimeString('en-GB',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit'});return!['Sat','Sun'].includes(wd)&&hm>='09:30'&&hm<'16:00'};
-function alertSig(t,s){const id=t+tf+s.t+s.dir;if(alerted.has(id)||Date.now()-s.t>TF[tf].min*60000*3)return;if(live()&&!rth())return;/* no new trades outside 9:30-4:00 ET */alerted.add(id);try{sessionStorage.setItem('sd.al',JSON.stringify([...alerted].slice(-200)))}catch(e){}
+function alertSig(t,s){if(botMode())return;/* bot sends trade alerts */const id=t+tf+s.t+s.dir;if(alerted.has(id)||Date.now()-s.t>TF[tf].min*60000*3)return;if(live()&&!rth())return;/* no new trades outside 9:30-4:00 ET */alerted.add(id);try{sessionStorage.setItem('sd.al',JSON.stringify([...alerted].slice(-200)))}catch(e){}
   const g=gateState(),open=g.L.find(p=>p.tk===t&&p.st!=='closed');
   if(open){if(open.dir===s.dir)return;exitPlan(open,s.entry,'Opposite signal fired')}
   const nm=`${t} ${s.dir>0?'CALL':'PUT'}`;
@@ -342,7 +376,7 @@ function alertSig(t,s){const id=t+tf+s.t+s.dir;if(alerted.has(id)||Date.now()-s.
 function exitPlan(p,px,why,r){const part=p.st==='t1'?'the rest':'the full position';p.st='closed';p.exit=px;p.why=why;
   if(r!=null)p.r=r;else{const m=(px-p.entry)*p.dir/Math.abs(p.entry-p.stop);p.r=Math.round((p.half?.5+m/2:m)*100)/100}
   p.log.push(`SELL ${f2(px)}: ${why}`);saveP();notify(`SELL ALL ${p.tk} ${p.dir>0?'CALL':'PUT'}`,`Sell ${part}${p.opt?' of your '+p.opt.label:''} now. ${p.tk} is near ${f2(px)}\nWhy: ${why}\nTrade result: ${p.r>0?'+':''}${p.r}R`,false);renderToday()}
-function checkPlans(t,B){const b=B.at(-1);if(!b)return;
+function checkPlans(t,B){if(botMode())return;const b=B.at(-1);if(!b)return;
   for(const p of todays()){if(p.tk!==t||p.tf!==tf||p.st==='closed'||b.t<=p.t)continue;const L=p.dir>0;
     if(p.st==='open'){if(L?b.l<=p.stop:b.h>=p.stop){exitPlan(p,p.stop,'Stop hit',-1);continue}
       if(L?b.h>=p.t1:b.l<=p.t1){p.st='t1';p.half=true;p.log.push(`SELL HALF ${f2(p.t1)}`);saveP();notify(`SELL HALF ${p.tk} ${p.dir>0?'CALL':'PUT'}`,`Sell half${p.opt?` of your ${p.opt.label} (about $${f2(p.opt.v1)})`:''} now.\n${p.tk} hit target 1 (${f2(p.t1)}).\nMove your stop to: ${p.tk} ${f2(p.entry)} (breakeven)\nSell the rest at: ${p.tk} ${f2(p.t2)}${p.opt?` (~$${f2(p.opt.v2)})`:''}`,true);renderToday();continue}}
@@ -352,9 +386,9 @@ function checkPlans(t,B){const b=B.at(-1);if(!b)return;
     if(!TF[p.tf].swing&&live()&&et>='15:45')exitPlan(p,b.c,'End of day exit (no overnight on intraday trades)')}}
 const CK=['Checked the earnings and economic calendar for today','Account size known: risk 1% per trade (stop distance × contracts)','Rule: no alert, no trade. No chasing.','Rule: sell half at T1 and the rest at T2 or the stop. Never move the stop down.',`Rule: done for the day after the limit, no revenge trades`];
 function renderToday(){const g=gateState(),L=g.L,tot=L.filter(p=>p.r!=null).reduce((a,p)=>a+p.r,0);
-  const ge=$('gate');ge.className='gate '+(g.locked?'stop':'ok');ge.textContent=g.locked?`Locked for today: ${L.length} trades, ${g.losses} losses (${tot>=0?'+':''}${tot.toFixed(2)}R). Walk away.`:`Open for trading: ${L.length}/${S.maxT} trades, ${g.losses}/${S.maxL} losses, ${tot>=0?'+':''}${tot.toFixed(2)}R today${live()?'':' (demo)'}`;
-  $('plans').innerHTML=L.length?L.slice().reverse().map(p=>`<div class="plan"><b class="${p.dir>0?'bull':'bear'}">${esc(p.tk)} ${p.dir>0?'CALL':'PUT'}</b> · ${esc(p.kind)} ${p.score} · ${p.st==='closed'?`closed ${p.r>0?'+':''}${p.r}R`:p.st==='t1'?'half off, stop at breakeven':'open'}<br><span class="mut">Entry ${f2(p.entry)} · stop ${f2(p.stop)} · T1 ${f2(p.t1)} · T2 ${f2(p.t2)}</span><br><span class="mut">${p.log.map(esc).join(' → ')}</span></div>`).join(''):'<p class="mut">No trades yet. Wait for an alert.</p>';
-  if(L.length)$('plans').insertAdjacentHTML('beforeend','<button id="clrT">Clear today\'s trades</button>');
+  const ge=$('gate');ge.className='gate '+(g.locked?'stop':'ok');ge.textContent=g.locked?`Locked for today: ${L.length} trades, ${g.losses} losses (${tot>=0?'+':''}${tot.toFixed(2)}R). Walk away.`:`Open for trading: ${L.length}/${S.maxT} trades, ${g.losses}/${S.maxL} losses, ${tot>=0?'+':''}${tot.toFixed(2)}R today${live()||botMode()?'':' (demo)'}${botMode()?' · from your bot':''}`;
+  $('plans').innerHTML=L.length?L.slice().reverse().map(p=>`<div class="plan"><b class="${p.dir>0?'bull':'bear'}">${esc(p.tk)} ${p.dir>0?'CALL':'PUT'}</b> · ${esc(p.kind)} ${p.score} ${p.opt?` · ${esc(p.opt.label)}`:''} · ${p.st==='closed'?`closed ${p.r>0?'+':''}${p.r}R`:p.st==='t1'?'half off, stop at breakeven':'open'}<br><span class="mut">Entry ${f2(p.entry)} · stop ${f2(p.stop)} · T1 ${f2(p.t1)} · T2 ${f2(p.t2)}</span>${p.log?`<br><span class="mut">${p.log.map(esc).join(' → ')}</span>`:''}</div>`).join(''):(botMode()&&!BOT?'<p class="mut">Loading your bot\'s trades…</p>':'<p class="mut">No trades yet. Wait for an alert.</p>');
+  if(L.length&&!botMode())$('plans').insertAdjacentHTML('beforeend','<button id="clrT">Clear today\'s trades</button>');
   let ck={};try{ck=JSON.parse(localStorage.getItem('sd.ck.'+today())||'{}')}catch(e){}
   $('ck').innerHTML='<p class="mut" style="margin:0 0 4px;font-size:14px">Pre-market checklist</p>'+CK.map((x,i)=>`<label><input type="checkbox" data-i="${i}" ${ck[i]?'checked':''}>${esc(x)}</label>`).join('')}
 $('plans').addEventListener('click',e=>{if(e.target.id!=='clrT')return;if(e.target.dataset.ok!=='1'){e.target.dataset.ok='1';e.target.textContent='Tap again to confirm';return}P[today()]=[];saveP();lastAct=null;try{sessionStorage.removeItem('sd.last')}catch(x){}renderToday();renderNow()});
@@ -416,16 +450,56 @@ function demoTick(){if(live())return;for(const [t,B] of store){const lb=B.at(-1)
 $('tfs').innerHTML=Object.keys(TF).map(k=>`<button data-tf="${k}" class="${k===tf?'on':''}">${k}</button>`).join('');
 $('tfs').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;tf=b.dataset.tf;S.tf=tf;save();[...$('tfs').children].forEach(x=>x.classList.toggle('on',x===b));store.clear();scanData={};sweeps=[];renderSweeps();load(tk).then(loadWatch)});
 $('tk').addEventListener('keydown',e=>{if(e.key==='Enter'){load($('tk').value).then(()=>{if(live())subStocks()})}});
-const fields={sKey:'key',sRest:'rest',sWs:'ws',sWl:'wl',sMin:'min',sPrem:'prem',sSw:'sw',sMaxT:'maxT',sMaxL:'maxL',sNtfy:'ntfy'};
+const fields={sKey:'key',sRest:'rest',sWs:'ws',sWl:'wl',sMin:'min',sPrem:'prem',sSw:'sw',sMaxT:'maxT',sMaxL:'maxL',sNtfy:'ntfy',sRepo:'repo'};
 $('setBtn').onclick=()=>{for(const[id,k]of Object.entries(fields))$(id).value=S[k];$('dlg').showModal()};
 $('cancel').onclick=()=>$('dlg').close();
-$('save').onclick=()=>{for(const[id,k]of Object.entries(fields))S[k]=['min','prem','maxT','maxL'].includes(k)?+$(id).value:$(id).value.trim();save();loadP();renderToday();$('dlg').close();store.clear();scanData={};sweeps=[];renderSweeps();load(tk).then(loadWatch)};
+$('save').onclick=()=>{for(const[id,k]of Object.entries(fields))S[k]=['min','prem','maxT','maxL'].includes(k)?+$(id).value:$(id).value.trim();save();loadP();renderToday();feedConnect();loadBot();renderProgress();$('dlg').close();store.clear();scanData={};sweeps=[];renderSweeps();load(tk).then(loadWatch)};
 $('notif').onclick=async()=>{try{const p=await Notification.requestPermission();$('notif').textContent=p==='granted'?'Alerts on':'Blocked by browser'}catch(e){$('notif').textContent='Not supported here'}beep(true)};
 
+/* ---------- live alerts feed (reads the bot's ntfy topic) ---------- */
+let feed=[];try{feed=JSON.parse(localStorage.getItem('sd.feed')||'[]')}catch(e){}
+const saveFeed=()=>{try{localStorage.setItem('sd.feed',JSON.stringify(feed.slice(0,300)))}catch(e){}};
+const KINDS=[['SELL HALF','sell','Trades'],['SELL ALL','sell','Trades'],['BUY','buy','Trades'],['NO TRADE','stop','Trades'],['UNUSUAL CALLS','buy','Unusual'],['UNUSUAL PUTS','sell','Unusual'],['PUMPING','buy','Movers'],['DUMPING','sell','Movers'],['GOOD MORNING','info','Info'],['MARKET CLOSED','info','Info'],['TEST ALERT','info','Info']];
+function parseAlert(m){const t=String(m.title||'').trim(),k=KINDS.find(k=>t.startsWith(k[0]))||[t.split(' ')[0]||'ALERT','info','Info'];
+  const w=t.slice(k[0].length).trim().split(/\s+/),tkr=/^[A-Z][A-Z.]{0,5}$/.test(w[0]||'')?w[0]:'',msg=String(m.message||''),c=msg.match(/([A-Z][a-z]{2} \d{1,2}) \$([\d.]+) (Call|Put)/);
+  return{id:String(m.id),t:(m.time||0)*1000,title:t,msg,kind:k[0],cls:k[1],group:k[2],tk:tkr,move:(w.find(x=>/%$/.test(x))||''),exp:c?c[1]:'',K:c?c[2]:'',cp:c?c[3]:''}}
+const ago=t=>{const s=(Date.now()-t)/1000;if(s<60)return'now';if(s<3600)return Math.floor(s/60)+'m ago';const d=new Date(t);return d.toDateString()===new Date().toDateString()?d.toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'}):d.toLocaleDateString('en-US',{month:'short',day:'numeric'})+' '+d.toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'})};
+let ff='All';const FF=['All','Trades','Unusual','Movers'];
+function renderFeed(){$('chips').innerHTML=FF.map(x=>`<button data-f="${x}" class="${x===ff?'on':''}">${x}</button>`).join('');
+  const el=$('feed');if(!S.ntfy){el.innerHTML='<p class="mut">Add your ntfy topic in Settings (Bot alerts topic) to see the bot\'s alerts here live.</p>';return}
+  const L=feed.filter(a=>ff==='All'||a.group===ff).slice(0,60);
+  el.innerHTML=L.length?L.map(a=>`<div class="al ${a.cls}" data-id="${esc(a.id)}"><div class="ah"><span class="badge">${esc(a.kind)}</span>${a.tk?`<b class="tk">${esc(a.tk)}</b>`:''}${a.move?`<b>${esc(a.move)}</b>`:''}<span class="ago">${ago(a.t)}</span></div>${a.exp?`<div class="ct">${esc(a.exp)} · $${esc(a.K)} ${esc(a.cp)}</div>`:''}<div class="am">${esc(a.exp?a.msg.split('\n').slice(1).join('\n'):a.msg)}</div>${a.tk?`<button class="go" data-tk="${esc(a.tk)}">Open ${esc(a.tk)} chart</button>`:''}</div>`).join(''):'<p class="mut">No alerts yet. They show up here the moment the bot sends them.</p>'}
+$('chips').addEventListener('click',e=>{const b=e.target.closest('button');if(b){ff=b.dataset.f;renderFeed()}});
+$('feed').addEventListener('click',e=>{const g=e.target.closest('.go');if(g){load(g.dataset.tk);window.scrollTo({top:0,behavior:'smooth'});return}const c=e.target.closest('.al');if(c)c.classList.toggle('open')});
+let toastT;function toast(a){const el=$('toast');el.innerHTML=`<b>${esc(a.kind)} ${esc(a.tk)} ${esc(a.move)}</b>${a.exp?`<div>${esc(a.exp)} · $${esc(a.K)} ${esc(a.cp)}</div>`:''}<div>${esc((a.exp?a.msg.split('\n')[1]:a.msg.split('\n')[0])||'')}</div>`;el.dataset.tk=a.tk;el.classList.add('show');clearTimeout(toastT);toastT=setTimeout(()=>el.classList.remove('show'),10000)}
+$('toast').addEventListener('click',e=>{const tk2=e.currentTarget.dataset.tk;e.currentTarget.classList.remove('show');if(tk2)load(tk2)});
+function addAlert(m,isLive){const a=parseAlert(m);if(feed.some(x=>x.id===a.id))return false;feed.push(a);feed.sort((x,y)=>y.t-x.t);feed=feed.slice(0,300);saveFeed();
+  if(isLive){toast(a);beep(a.cls!=='sell');try{if(Notification.permission==='granted')new Notification(a.title,{body:a.msg})}catch(e){}renderFeed();renderNow();setTimeout(loadBot,90000)}return true}
+let es=null;
+async function feedConnect(){if(es){es.close();es=null}renderFeed();if(!S.ntfy)return;const topic=encodeURIComponent(S.ntfy);
+  try{const since=feed.length?feed[0].id:'12h',r=await fetch(`https://ntfy.sh/${topic}/json?poll=1&since=${encodeURIComponent(since)}`);let n=0;
+    for(const ln of (await r.text()).split('\n')){if(!ln.trim())continue;try{const m=JSON.parse(ln);if(m.event==='message'&&addAlert(m,false))n++}catch(x){}}
+    if(n){renderFeed();renderNow()}}catch(e){}
+  try{es=new EventSource(`https://ntfy.sh/${topic}/sse`);es.onmessage=e=>{try{const m=JSON.parse(e.data);if(m.event==='message')addAlert(m,true)}catch(x){}}}catch(e){}}
+async function loadBot(){if(!botMode()||!S.repo)return;try{const r=await fetch(`https://raw.githubusercontent.com/${S.repo}/main/signal-bot-state.json?t=${Date.now()}`,{cache:'no-store'});if(r.ok){BOT=await r.json();renderToday();renderNow();renderProgress()}}catch(e){}}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){feedConnect();loadBot()}});
+setInterval(()=>{renderFeed()},60000);setInterval(loadBot,60000);
+
+/* ---------- my progress (journal) ---------- */
+function renderProgress(){const el=$('prog');if(!el)return;const days=botMode()?((BOT&&BOT.days)||{}):P;
+  const rows=Object.entries(days).map(([d,L])=>[d,(L||[]).filter(p=>p.r!=null)]).filter(([d,L])=>L.length).sort((a,b)=>a[0]<b[0]?-1:1);
+  if(!rows.length){el.innerHTML='<p class="mut">Your journal fills in as trades close. Every trade, win or loss, shows up here so you can see whether following the rules is paying off.</p>';return}
+  const all=rows.flatMap(([d,L])=>L.map(p=>({...p,d}))),sum=a=>a.reduce((x,p)=>x+p.r,0),cut=n=>ymd(new Date(Date.now()-n*864e5));
+  const wk=all.filter(p=>p.d>cut(7)),mo=all.filter(p=>p.d>cut(30)),wins=all.filter(p=>p.r>0).length,dayR=rows.map(([d,L])=>[d,sum(L)]),green=dayR.filter(x=>x[1]>0).length;
+  const best=dayR.reduce((a,b)=>b[1]>a[1]?b:a),worst=dayR.reduce((a,b)=>b[1]<a[1]?b:a),sg=x=>(x>=0?'+':'')+x.toFixed(2)+'R';
+  const last=dayR.slice(-20),mx=Math.max(...last.map(x=>Math.abs(x[1])),.5);
+  el.innerHTML=`<div class="pg">${[['This week',sg(sum(wk))],['Last 30 days',sg(sum(mo))],['Win rate',Math.round(100*wins/all.length)+'%'],['Avg per trade',sg(sum(all)/all.length)],['Green days',`${green}/${dayR.length}`],['Trades',all.length]].map(([k,v])=>`<div><span>${k}</span><b>${v}</b></div>`).join('')}</div>
+  ${last.map(([d,r])=>`<div class="dr"><span class="mut">${esc(d.slice(5))}</span><div class="tr"><i style="left:${r>=0?50:50-50*Math.abs(r)/mx}%;width:${50*Math.abs(r)/mx}%;background:${r>=0?'var(--green)':'var(--red)'}"></i></div><b class="${r>=0?'bull':'bear'}" style="text-align:right">${sg(r)}</b></div>`).join('')}
+  <p class="mut" style="font-size:14px">1R = the amount you risk on one trade. Best day ${esc(best[0].slice(5))} (${sg(best[1])}), worst day ${esc(worst[0].slice(5))} (${sg(worst[1])}).</p>`}
 let simple=true;try{simple=localStorage.getItem('sd.simple')!=='0'}catch(e){}
 const applyView=()=>{document.body.classList.toggle('simple',simple);$('viewBtn').textContent=simple?'Details':'Simple';chart&&chart.timeScale().fitContent()};
 $('viewBtn').onclick=()=>{simple=!simple;try{localStorage.setItem('sd.simple',simple?'1':'0')}catch(e){}applyView()};
-initChart();applyView();renderSweeps();renderToday();renderNow();
+initChart();applyView();renderSweeps();renderToday();renderNow();renderFeed();renderProgress();feedConnect();loadBot();
 load(tk).then(loadWatch);
 demoTimer=setInterval(demoTick,2000);
 }
