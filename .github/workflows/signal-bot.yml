@@ -1,0 +1,39 @@
+name: signal-bot
+on:
+  schedule:
+    - cron: '*/5 13-21 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      ping:
+        description: 'Send a test push only'
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency: signal-bot
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Run bot once
+        run: node signal-bot.mjs ${{ inputs.ping && '--ping' || '--once' }}
+        env:
+          POLYGON_KEY: ${{ secrets.POLYGON_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          WATCHLIST: ${{ vars.WATCHLIST }}
+          TF: ${{ vars.TF }}
+          MIN_SCORE: ${{ vars.MIN_SCORE }}
+          MAX_TRADES: ${{ vars.MAX_TRADES }}
+          MAX_LOSSES: ${{ vars.MAX_LOSSES }}
+      - name: Save trade state
+        run: |
+          git config user.name "signal-bot"
+          git config user.email "signal-bot@users.noreply.github.com"
+          git add signal-bot-state.json 2>/dev/null || exit 0
+          git commit -m "bot state" || exit 0
+          git pull --rebase -q && git push -q
