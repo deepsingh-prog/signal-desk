@@ -459,7 +459,7 @@ $('notif').onclick=async()=>{try{const p=await Notification.requestPermission();
 /* ---------- live alerts feed (reads the bot's ntfy topic) ---------- */
 let feed=[];try{feed=JSON.parse(localStorage.getItem('sd.feed')||'[]')}catch(e){}
 const saveFeed=()=>{try{localStorage.setItem('sd.feed',JSON.stringify(feed.slice(0,300)))}catch(e){}};
-const KINDS=[['SELL HALF','sell','Trades'],['SELL ALL','sell','Trades'],['BUY','buy','Trades'],['NO TRADE','stop','Trades'],['UNUSUAL CALLS','buy','Unusual'],['UNUSUAL PUTS','sell','Unusual'],['PUMPING','buy','Movers'],['DUMPING','sell','Movers'],['GOOD MORNING','info','Info'],['MARKET CLOSED','info','Info'],['TEST ALERT','info','Info']];
+const KINDS=[['SELL HALF','sell','Trades'],['SELL ALL','sell','Trades'],['BUY','buy','Trades'],['NO TRADE','stop','Trades'],['UNUSUAL CALLS','buy','Unusual'],['UNUSUAL PUTS','sell','Unusual'],['PREMARKET','stop','Movers'],['PUMPING','buy','Movers'],['DUMPING','sell','Movers'],['GOOD MORNING','info','Info'],['MARKET CLOSED','info','Info'],['TEST ALERT','info','Info']];
 function parseAlert(m){const t=String(m.title||'').trim(),k=KINDS.find(k=>t.startsWith(k[0]))||[t.split(' ')[0]||'ALERT','info','Info'];
   const w=t.slice(k[0].length).trim().split(/\s+/),tkr=/^[A-Z][A-Z.]{0,5}$/.test(w[0]||'')?w[0]:'',msg=String(m.message||''),c=msg.match(/([A-Z][a-z]{2} \d{1,2}) \$([\d.]+) (Call|Put)/);
   return{id:String(m.id),t:(m.time||0)*1000,title:t,msg,kind:k[0],cls:k[1],group:k[2],tk:tkr,move:(w.find(x=>/%$/.test(x))||''),exp:c?c[1]:'',K:c?c[2]:'',cp:c?c[3]:''}}
