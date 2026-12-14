@@ -15,6 +15,15 @@ const CFG = {
   maxL: +(env.MAX_LOSSES || 2),
   state: env.STATE_FILE || './signal-bot-state.json',
   dry: env.DRY_RUN === '1',     // print alerts instead of pushing
+  // Unusual options activity (high volume + high open interest)
+  uoa: env.UOA !== '0',
+  uoaWatch: (env.UOA_WATCHLIST || env.WATCHLIST || 'SPY,QQQ,AAPL,NVDA,TSLA,AMD,META,AMZN').split(',').map(s => s.trim().toUpperCase()).filter(Boolean),
+  uoaVol: +(env.UOA_MIN_VOLUME || 2000),
+  uoaOI: +(env.UOA_MIN_OI || 1000),
+  uoaRatio: +(env.UOA_MIN_RATIO || 1),
+  uoaPrem: +(env.UOA_MIN_PREMIUM || 250000),
+  uoaDte: +(env.UOA_MAX_DTE || 45),
+  uoaMax: +(env.UOA_MAX_PER_TICKER || 3),
 };
 const S = { min: CFG.min };
 const TF = { '5m': { min: 5, days: 10, mult: 5, span: 'minute', swing: false }, '15m': { min: 15, days: 20, mult: 15, span: 'minute', swing: false }, '1h': { min: 60, days: 60, mult: 1, span: 'hour', swing: true }, '1D': { min: 1440, days: 420, mult: 1, span: 'day', swing: true } };
@@ -36,6 +45,7 @@ function analyze(B,swing){
   const e9=ema(c,9),e21=ema(c,21),e50=ema(c,50),R=rsi(c),A=atr(h,l,c),D=adx(h,l,c);
   const m=ema(c,12).map((x,i)=>x-ema(c,26)[i]),sg=ema(m,9),hist=m.map((x,i)=>x-sg[i]);
   const ref=swing?sma(c,20):vwap(B),va=sma(v,20);
+  const obv=[0];for(let i=1;i<c.length;i++)obv[i]=obv[i-1]+(c[i]>c[i-1]?v[i]:c[i]<c[i-1]?-v[i]:0);
   const factors=(i,dir)=>{const L=dir>0;return[
     ['Trend: price vs 50 EMA',20,L?c[i]>e50[i]:c[i]<e50[i]],
     ['Momentum: 9 EMA vs 21 EMA',20,L?e9[i]>e21[i]:e9[i]<e21[i]],
@@ -59,25 +69,37 @@ function analyze(B,swing){
     if(up)cands.push([1,'Trend',factors(i,1)]);if(dn)cands.push([-1,'Trend',factors(i,-1)]);
     const bl=bounceF(i,1),bs_=bounceF(i,-1);if(bl[0][2]&&bl[1][2])cands.push([1,'Bounce',bl]);if(bs_[0][2]&&bs_[1][2])cands.push([-1,'Fade',bs_]);
     for(const [dir,kind,f] of cands){const s=sc(f);if(s<S.min)continue;if(dir>0&&i-lastL<5)continue;if(dir<0&&i-lastS<5)continue;
-      const e=c[i],r=1.5*A[i];sigs.push({i,t:B[i].t,dir,kind,score:s,f,entry:e,stop:e-dir*r,t1:e+dir*r,t2:e+dir*2*r});if(dir>0)lastL=i;else lastS=i}
+      const e=c[i],r=1.5*A[i];sigs.push({i,t:B[i].t,dir,kind,score:s,f,entry:e,stop:e-dir*r,t1:e+dir*r,t2:e+dir*2*r,rvol:va[i]?v[i]/va[i]:1,obvOk:dir>0?obv[i]>obv[i-10]:obv[i]<obv[i-10]});if(dir>0)lastL=i;else lastS=i}
   }
   const n=B.length-1;return{sigs,now:{long:sc(factors(n,1)),short:sc(factors(n,-1))},atr:A[n]};
 }
 
 /* ---------- data ---------- */
 const ymd=d=>d.toLocaleDateString('en-CA',{timeZone:'America/New_York'});
-async function api(path,q={}){const u=new URL(CFG.rest+path);Object.entries({...q,apiKey:CFG.key}).forEach(([k,v])=>u.searchParams.set(k,v));const r=await fetch(u);if(!r.ok)throw new Error(`${r.status} ${(await r.text()).slice(0,140)}`);return r.json()}
+async function api(path,q={},tries=3){const u=new URL(CFG.rest+path);Object.entries({...q,apiKey:CFG.key}).forEach(([k,v])=>u.searchParams.set(k,v));const r=await fetch(u);if(r.status===429&&tries>0){await sleep(13000);return api(path,q,tries-1)}if(!r.ok)throw new Error(`${r.status} ${(await r.text()).slice(0,140)}`);return r.json()}
 async function bars(tk){const c=TF[CFG.tf],to=new Date(),fr=new Date(Date.now()-c.days*864e5);
   const j=await api(`/v2/aggs/ticker/${encodeURIComponent(tk)}/range/${c.mult}/${c.span}/${ymd(fr)}/${ymd(to)}`,{adjusted:'true',sort:'asc',limit:50000});
   return(j.results||[]).map(r=>({t:r.t,o:r.o,h:r.h,l:r.l,c:r.c,v:r.v}))}
 const closedOnly=B=>{const now=Date.now();if(CFG.tf==='1D')return B.filter(b=>nyDay(b.t)!==nyDay(now));const step=TF[CFG.tf].min*60000;return B.filter(b=>b.t+step<=now)};
 async function pickContract(tk,s){try{const swing=TF[CFG.tf].swing,now=new Date(),lo=new Date(now.getTime()+(swing?10:0)*864e5),hi=new Date(now.getTime()+(swing?50:8)*864e5),call=s.dir>0;
-  const j=await api(`/v3/snapshot/options/${encodeURIComponent(tk)}`,{'expiration_date.gte':ymd(lo),'expiration_date.lte':ymd(hi),contract_type:call?'call':'put','strike_price.gte':(s.entry*.9).toFixed(2),'strike_price.lte':(s.entry*1.1).toFixed(2),limit:250});
-  const rows=(j.results||[]).map(r=>{const d=r.details||{},q=r.last_quote||{},dl=(r.greeks||{}).delta??0,mid=((q.bid||0)+(q.ask||0))/2,sp=((q.ask||0)-(q.bid||0))/Math.max(mid,.01);
-    return{d,dl,mid,sp,oi:r.open_interest||0,iv:r.implied_volatility||.3,rank:sp*2+Math.abs(Math.abs(dl)-.5)-Math.log10((r.open_interest||0)+10)*.1}}).filter(x=>Math.abs(x.dl)>=.35&&Math.abs(x.dl)<=.65&&x.mid>0).sort((a,b)=>a.rank-b.rank);
+  const j=await api(`/v3/snapshot/options/${encodeURIComponent(tk)}`,{'expiration_date.gte':ymd(lo),'expiration_date.lte':ymd(hi),'strike_price.gte':(s.entry*.9).toFixed(2),'strike_price.lte':(s.entry*1.1).toFixed(2),limit:250});
+  const all=j.results||[],flow={c:0,p:0,tot:0};for(const r of all){const vv=(r.day||{}).volume||0,ty=(r.details||{}).contract_type;if(ty==='call')flow.c+=vv;else if(ty==='put')flow.p+=vv;flow.tot+=vv}
+  const rows=all.filter(r=>(r.details||{}).contract_type===(call?'call':'put')).map(r=>{const d=r.details||{},q=r.last_quote||{},dl=(r.greeks||{}).delta??0,mid=((q.bid||0)+(q.ask||0))/2,sp=((q.ask||0)-(q.bid||0))/Math.max(mid,.01);
+    return{d,dl,mid,sp,vol:(r.day||{}).volume||0,oi:r.open_interest||0,iv:r.implied_volatility||.3,rank:sp*2+Math.abs(Math.abs(dl)-.5)-Math.log10((r.open_interest||0)+10)*.1}}).filter(x=>Math.abs(x.dl)>=.35&&Math.abs(x.dl)<=.65&&x.mid>0).sort((a,b)=>a.rank-b.rank);
   const b=rows[0];if(!b)return'';const T=Math.max((new Date(b.d.expiration_date+'T16:00:00-05:00')-now)/864e5,.05)/365,hold=swing?3/365:2/24/365;
-  const v1=bs(s.t1,b.d.strike_price,T-hold,b.iv,call).p;
-  return `\nOption: ${b.d.expiration_date} $${b.d.strike_price} ${call?'Call':'Put'}, about $${b.mid.toFixed(2)} (worth ~$${v1.toFixed(2)} at target 1)`}catch(e){return''}}
+  const K=b.d.strike_price,v=x=>bs(x,K,T-hold,b.iv,call).p;
+  return{label:`${fmtExp(b.d.expiration_date)} $${K} ${call?'Call':'Put'}`,mid:b.mid,v1:v(s.t1),v2:v(s.t2),vs:v(s.stop),delta:b.dl,oi:b.oi,vol:b.vol,flow}}catch(e){return null}}
+function volCheck(s,o){let pts=0;const parts=[`${tkName(s)}volume ${s.rvol.toFixed(1)}x avg`];if(s.rvol>=1.5)pts++;
+  parts.push(`OBV ${s.obvOk?'confirms':'disagrees'}`);if(s.obvOk)pts++;
+  if(o&&o.flow&&o.flow.tot>0){const pct=Math.round(100*(s.dir>0?o.flow.c:o.flow.p)/o.flow.tot);parts.push(`${s.dir>0?'calls':'puts'} ${pct}% of options volume`);if(pct>=55)pts++;
+    parts.push(`strike vol ${o.vol.toLocaleString()} / OI ${o.oi.toLocaleString()}`);if(o.oi>0&&o.vol>=.5*o.oi)pts++}
+  const max=o&&o.flow&&o.flow.tot>0?4:2,g=pts>=max-1&&pts>=2?'STRONG':pts>=Math.ceil(max/2)?'OK':'WEAK';
+  return `Volume: ${g} (${parts.join(', ')})`+(g==='WEAK'?'\nWeak volume: skip it or use half size.':'')}
+const tkName=s=>'stock ';
+const fmtExp=e=>new Date(e+'T12:00:00Z').toLocaleDateString('en-US',{month:'short',day:'numeric',timeZone:'UTC'});
+const $$=x=>'$'+(+x).toFixed(2);
+function buyMsg(tk,s,o){if(!o)return`Buy now. ${tk} is near ${f2(s.entry)}\nSell half at: ${f2(s.t1)}\nSell the rest at: ${f2(s.t2)}\nGet out if price hits: ${f2(s.stop)}\n(${s.kind} setup, score ${s.score})\n${volCheck(s,null)}`;
+  return`${o.label}\nBuy at: about ${$$(o.mid)}\nSell half at: ~${$$(o.v1)} (when ${tk} hits ${f2(s.t1)})\nSell the rest at: ~${$$(o.v2)} (${tk} ${f2(s.t2)})\nGet out at: ~${$$(o.vs)} (if ${tk} hits ${f2(s.stop)})\n(${s.kind} setup, score ${s.score}, delta ${o.delta.toFixed(2)})\n${volCheck(s,o)}`}
 
 /* ---------- alerts + state ---------- */
 let st={seen:{},days:{},sent:{}};try{st={...st,...JSON.parse(fs.readFileSync(CFG.state,'utf8'))}}catch(e){}
@@ -85,16 +107,16 @@ const saveSt=()=>{try{fs.writeFileSync(CFG.state,JSON.stringify(st))}catch(e){co
 const today=()=>ymd(new Date()),plans=()=>(st.days[today()]=st.days[today()]||[]);
 const f2=x=>(+x).toFixed(2);
 async function push(title,msg,up){const line=`[${new Date().toLocaleTimeString('en-US',{timeZone:'America/New_York'})} ET] ${title}: ${msg}`;console.log(line);
-  if(CFG.dry||!CFG.topic)return;try{await fetch('https://ntfy.sh/'+encodeURIComponent(CFG.topic),{method:'POST',body:msg,headers:{Title:title,Priority:'urgent',Tags:/^BUY/.test(title)?'green_circle':/^SELL HALF/.test(title)?'moneybag':/^SELL/.test(title)?'red_circle':'no_entry'}})}catch(e){console.error('push failed',e.message)}}
+  if(CFG.dry||!CFG.topic)return;try{await fetch('https://ntfy.sh/'+encodeURIComponent(CFG.topic),{method:'POST',body:msg,headers:{Title:title,Priority:'urgent',Tags:/^UNUSUAL/.test(title)?'fire':/^BUY/.test(title)?'green_circle':/^SELL HALF/.test(title)?'moneybag':/^SELL/.test(title)?'red_circle':'no_entry'}})}catch(e){console.error('push failed',e.message)}}
 const gate=()=>{const L=plans(),losses=L.filter(p=>p.r!=null&&p.r<0).length;return{L,losses,locked:L.length>=CFG.maxT||losses>=CFG.maxL}};
 async function exitPlan(p,px,why,r){const part=p.st==='t1'?'the rest':'the full position';p.st='closed';p.exit=px;p.why=why;
   if(r!=null)p.r=r;else{const m=(px-p.entry)*p.dir/Math.abs(p.entry-p.stop);p.r=Math.round((p.half?.5+m/2:m)*100)/100}
-  saveSt();await push(`SELL ALL ${p.tk} ${p.dir>0?'CALL':'PUT'}`,`Sell ${part} now. ${p.tk} is near ${f2(px)}\nWhy: ${why}\nTrade result: ${p.r>0?'+':''}${p.r}R`,false)}
+  saveSt();await push(`SELL ALL ${p.tk} ${p.dir>0?'CALL':'PUT'}`,`Sell ${part}${p.opt?' of your '+p.opt.label:''} now. ${p.tk} is near ${f2(px)}\nWhy: ${why}\nTrade result: ${p.r>0?'+':''}${p.r}R`,false)}
 async function checkPlans(tk,B){const b=B.at(-1);if(!b)return;
   for(const p of plans()){if(p.tk!==tk||p.st==='closed')continue;const after=B.filter(x=>x.t>p.t);if(!after.length)continue;const L=p.dir>0;
     for(const x of after){ if(p.st==='closed')break;if(x.t<(p.cur||0))continue;p.cur=x.t;// resume where we left off; the forming bar is re-read each minute
       if(p.st==='open'){if(L?x.l<=p.stop:x.h>=p.stop){await exitPlan(p,p.stop,'Stop hit',-1);break}
-        if(L?x.h>=p.t1:x.l<=p.t1){p.st='t1';p.half=true;p.t1At=x.t;saveSt();await push(`SELL HALF ${p.tk} ${p.dir>0?'CALL':'PUT'}`,`Sell half now. Target 1 (${f2(p.t1)}) was hit.\nMove your stop to: ${f2(p.entry)} (breakeven)\nSell the rest at: ${f2(p.t2)}`,true)}}
+        if(L?x.h>=p.t1:x.l<=p.t1){p.st='t1';p.half=true;p.t1At=x.t;saveSt();await push(`SELL HALF ${p.tk} ${p.dir>0?'CALL':'PUT'}`,`Sell half${p.opt?` of your ${p.opt.label} (about ${$$(p.opt.v1)})`:''} now.\n${p.tk} hit target 1 (${f2(p.t1)}).\nMove your stop to: ${p.tk} ${f2(p.entry)} (breakeven)\nSell the rest at: ${p.tk} ${f2(p.t2)}${p.opt?` (~${$$(p.opt.v2)})`:''}`,true)}}
       if(p.st==='t1'){if(L?x.h>=p.t2:x.l<=p.t2){await exitPlan(p,p.t2,'T2 hit',1.5);break}if(x.t>p.t1At&&(L?x.l<=p.entry:x.h>=p.entry)){await exitPlan(p,p.entry,'Breakeven stop hit',.5);break}}}
     saveSt();
     if(p.st!=='closed'&&after.length>20)await exitPlan(p,b.c,'Time stop (20 bars, no follow-through)');
@@ -105,9 +127,37 @@ async function onSignal(tk,s){const id=`${tk}|${CFG.tf}|${s.t}|${s.dir}`;if(st.s
   if(open){if(open.dir===s.dir){saveSt();return}await exitPlan(open,s.entry,'Opposite signal fired')}
   const nm=`${tk} ${s.dir>0?'CALL':'PUT'}`;
   if(gate().locked){saveSt();return push('NO TRADE',`Skip ${nm}.\nYou already hit today's limit.\nNo more trades today.`,false)}
-  const c=await pickContract(tk,s);
-  g.L.push({tk,dir:s.dir,kind:s.kind,score:s.score,entry:s.entry,stop:s.stop,t1:s.t1,t2:s.t2,t:s.t,st:'open',r:null});saveSt();
-  await push(`BUY ${nm}`,`Buy now. ${tk} is near ${f2(s.entry)}${c}\nSell half at: ${f2(s.t1)}\nSell the rest at: ${f2(s.t2)}\nGet out if price hits: ${f2(s.stop)}\n(${s.kind} setup, score ${s.score})`,true)}
+  const o=await pickContract(tk,s);
+  g.L.push({tk,dir:s.dir,kind:s.kind,score:s.score,entry:s.entry,stop:s.stop,t1:s.t1,t2:s.t2,t:s.t,st:'open',r:null,opt:o});saveSt();
+  await push(`BUY ${nm}`,buyMsg(tk,s,o),true)}
+
+/* ---------- unusual options activity ---------- */
+async function getUrl(u,tries=3){u=new URL(u);u.searchParams.set('apiKey',CFG.key);const r=await fetch(u);if(r.status===429&&tries>0){await sleep(13000);return getUrl(u,tries-1)}if(!r.ok)throw new Error(`${r.status} ${(await r.text()).slice(0,140)}`);return r.json()}
+async function chainAll(tk){const now=new Date(),q={'expiration_date.gte':ymd(now),'expiration_date.lte':ymd(new Date(now.getTime()+CFG.uoaDte*864e5)),limit:250};
+  const first=await api(`/v3/snapshot/options/${encodeURIComponent(tk)}`,{...q,limit:10});const px=(((first.results||[])[0]||{}).underlying_asset||{}).price||null;
+  if(px){q['strike_price.gte']=(px*.85).toFixed(2);q['strike_price.lte']=(px*1.15).toFixed(2)}
+  let j=await api(`/v3/snapshot/options/${encodeURIComponent(tk)}`,q),rows=[...(j.results||[])],pages=0;
+  while(j.next_url&&++pages<15){j=await getUrl(j.next_url);rows.push(...(j.results||[]))}
+  return{px,rows}}
+const money=x=>x>=1e6?'$'+(x/1e6).toFixed(1)+'M':'$'+Math.round(x/1e3)+'K';
+function uoaHits(tk,px,rows,now=Date.now()){const out=[];
+  for(const r of rows){const d=r.details||{},day=r.day||{},q=r.last_quote||{},lt=r.last_trade||{},g=r.greeks||{};
+    const vol=day.volume||0,oi=r.open_interest||0;if(!d.ticker||vol<CFG.uoaVol||oi<CFG.uoaOI||vol<CFG.uoaRatio*oi)continue;
+    const px1=day.vwap||lt.price||day.close||0,prem=vol*px1*100;if(prem<CFG.uoaPrem)continue;
+    const call=d.contract_type==='call',dte=Math.max(0,Math.round((new Date(d.expiration_date+'T16:00:00-05:00')-now)/864e5));
+    const last=lt.price||day.close||0,bid=q.bid||0,ask=q.ask||0,sp=ask-bid;let side='side unknown',dirn=0;
+    if(ask>0&&last>0){if(last>=ask-.25*sp){side='at the ask (buyers)';dirn=call?1:-1}else if(last<=bid+.25*sp){side='at the bid (sellers)';dirn=call?-1:1}else side='near mid'}
+    const read=dirn>0?'Bullish: aggressive call buying':dirn<0?(call?'Bearish: calls being sold':'Bearish: aggressive put buying'):(call?'Heavy call activity, direction unconfirmed':'Heavy put activity, direction unconfirmed');
+    out.push({tk,sym:d.ticker,call,K:d.strike_price,exp:d.expiration_date,dte,vol,oi,ratio:vol/oi,prem,px1,iv:r.implied_volatility||0,delta:g.delta,side,read,upx:px})}
+  return out.sort((a,b)=>b.prem-a.prem)}
+function uoaMsg(h){const mny=h.upx?((h.call?h.K/h.upx-1:1-h.K/h.upx)*100):null;
+  return`${fmtExp(h.exp)} $${h.K} ${h.call?'Call':'Put'} (${h.dte===0?'expires today':`expires in ${h.dte}d`})\nVolume ${h.vol.toLocaleString()} vs OI ${h.oi.toLocaleString()} (${h.ratio.toFixed(1)}x)\nPremium ~${money(h.prem)} · avg price $${h.px1.toFixed(2)}${h.iv?` · IV ${Math.round(h.iv*100)}%`:''}${h.delta!=null?` · delta ${(+h.delta).toFixed(2)}`:''}\n${h.upx?`${h.tk} ${f2(h.upx)} · strike ${Math.abs(mny).toFixed(1)}% ${mny>=0?'out of':'in'} the money\n`:''}Traded ${h.side}\nRead: ${h.read}\n(Options data 15 min delayed. Not a trade signal by itself.)`}
+async function scanUOA(){const d=today();st.uoa=st.uoa||{};let sent=0;
+  for(const tk of CFG.uoaWatch){try{const{px,rows}=await chainAll(tk);const hits=uoaHits(tk,px,rows);let n=0;
+      for(const h of hits){if(n>=CFG.uoaMax)break;const key=d+'|'+h.sym,prev=st.uoa[key];if(prev&&h.vol<prev*2)continue;
+        st.uoa[key]=h.vol;n++;sent++;await push(`UNUSUAL ${h.call?'CALLS':'PUTS'} ${tk}`,uoaMsg(h),h.call)}}
+    catch(e){console.error('UOA',tk,e.message)}}
+  for(const k of Object.keys(st.uoa))if(!k.startsWith(d))delete st.uoa[k];saveSt();return sent}
 
 /* ---------- schedule ---------- */
 const etParts=()=>{const d=new Date(),wd=d.toLocaleDateString('en-US',{timeZone:'America/New_York',weekday:'short'}),hm=d.toLocaleTimeString('en-GB',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit'});return{wd,hm,weekday:!['Sat','Sun'].includes(wd)}};
@@ -119,6 +169,7 @@ async function tick(){const {hm,weekday}=etParts();if(!weekday)return;const d=to
   if(hm>='16:05'&&hm<'16:30'&&!st.sent['eod'+d]){st.sent['eod'+d]=1;saveSt();const L=plans(),tot=L.filter(p=>p.r!=null).reduce((a,p)=>a+p.r,0);
     await push('MARKET CLOSED',L.length?`Today: ${L.length} trades\n${L.map(p=>`${p.tk} ${p.r==null?'still open':(p.r>0?'+':'')+p.r+'R'}`).join('\n')}\nTotal: ${tot>=0?'+':''}${tot.toFixed(2)}R`:'No trades today. Waiting was the right call.',true)}
   if(hm<'09:30'||hm>='16:00')return;
+  if(CFG.uoa&&hm>='09:45'&&hm<'16:10'){try{await scanUOA()}catch(e){console.error('UOA',e.message)}}
   const step=TF[CFG.tf].min*60000,bucket=CFG.tf==='1D'?(hm>='09:31'?d:-1):Math.floor((Date.now()-20000)/step);
   const newBar=bucket!==st.lastBucket&&bucket!==-1;
   const openTk=new Set(plans().filter(p=>p.st!=='closed').map(p=>p.tk));
@@ -132,10 +183,14 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 /* ---------- self-test: node signal-bot.mjs --test ---------- */
 if(process.argv.includes('--test')){let x=7;const rnd=()=>{x=(x*16807)%2147483647;return x/2147483647};const B=[];let p=100,dr=0;
   for(let i=0;i<1500;i++){if(i%60===0)dr=(rnd()-.5)*.0015;const o=p,c=Math.max(1,o*(1+dr+(rnd()-.5)*.005));B.push({t:Date.UTC(2026,0,5)+i*9e5,o,h:Math.max(o,c)+p*rnd()*.002,l:Math.min(o,c)-p*rnd()*.002,c,v:1e5*(.5+rnd()*(rnd()<.08?4:1.2))});p=c}
+  const fake=[{details:{ticker:'O:NVDA261226C00190000',contract_type:'call',strike_price:190,expiration_date:'2026-12-26'},day:{volume:12400,vwap:2.5},open_interest:3100,last_quote:{bid:2.45,ask:2.55},last_trade:{price:2.55},implied_volatility:.48,greeks:{delta:.42}},
+    {details:{ticker:'O:NVDA261226P00170000',contract_type:'put',strike_price:170,expiration_date:'2026-12-26'},day:{volume:900,vwap:1.1},open_interest:5000}];
+  const hs=uoaHits('NVDA',186.2,fake,Date.UTC(2026,11,15,17));console.log('UOA hits',hs.length);if(hs[0])console.log(uoaMsg(hs[0]));
   const r=analyze(B,false);console.log('signals',r.sigs.length,'last',r.sigs.at(-1)&&{dir:r.sigs.at(-1).dir,kind:r.sigs.at(-1).kind,score:r.sigs.at(-1).score},'now',r.now);process.exit(0)}
 
 if(process.argv.includes('--ping')){await push('TEST ALERT','Signal bot is connected.\nYour BUY and SELL alerts will show up here.',true);process.exit(0)}
 if(!CFG.key){console.error('Set POLYGON_KEY');process.exit(1)}
+if(process.argv.includes('--uoa')){const n=await scanUOA();console.log('UOA alerts sent:',n);process.exit(0)}
 if(process.argv.includes('--once')){await tick();saveSt();process.exit(0)}// GitHub Actions mode
 if(!CFG.topic&&!CFG.dry)console.warn('NTFY_TOPIC not set: alerts print to console only');
 console.log(`Signal bot: ${CFG.watch.join(',')} on ${CFG.tf}, min score ${CFG.min}. Checking every minute during market hours (ET).`);
