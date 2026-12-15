@@ -83,7 +83,14 @@ function analyze(B,swing){
 /* ---------- data ---------- */
 const ymd=d=>d.toLocaleDateString('en-CA',{timeZone:'America/New_York'});
 async function api(path,q={},tries=3){const u=new URL(CFG.rest+path);Object.entries({...q,apiKey:CFG.key}).forEach(([k,v])=>u.searchParams.set(k,v));const r=await fetch(u);if(r.status===429&&tries>0){await sleep(13000);return api(path,q,tries-1)}if(!r.ok)throw new Error(`${r.status} ${(await r.text()).slice(0,140)}`);return r.json()}
-async function bars(tk){const c=TF[CFG.tf],to=new Date(),fr=new Date(Date.now()-c.days*864e5);
+const ALP_TF={'5m':'5Min','15m':'15Min','1h':'1Hour','1D':'1Day'};
+async function alpBars(tk,tfKey,days){const start=new Date(Date.now()-days*864e5).toISOString();let out=[],token=null,pages=0;
+  do{const q={symbols:tk,timeframe:ALP_TF[tfKey],start,limit:10000,adjustment:'split',feed:'iex'};if(token)q.page_token=token;
+    const j=await alp('/v2/stocks/bars',q);for(const b of ((j.bars||{})[tk]||[]))out.push({t:new Date(b.t).getTime(),o:b.o,h:b.h,l:b.l,c:b.c,v:b.v});token=j.next_page_token}while(token&&++pages<10);
+  return out}
+async function bars(tk){if(CFG.alpKey){try{const B=await alpBars(tk,CFG.tf,TF[CFG.tf].days);if(B.length>=70)return B}catch(e){console.error('alpaca bars',tk,e.message)}}
+  return polyBars(tk)}
+async function polyBars(tk){const c=TF[CFG.tf],to=new Date(),fr=new Date(Date.now()-c.days*864e5);
   const j=await api(`/v2/aggs/ticker/${encodeURIComponent(tk)}/range/${c.mult}/${c.span}/${ymd(fr)}/${ymd(to)}`,{adjusted:'true',sort:'asc',limit:50000});
   return(j.results||[]).map(r=>({t:r.t,o:r.o,h:r.h,l:r.l,c:r.c,v:r.v}))}
 const closedOnly=B=>{const now=Date.now();if(CFG.tf==='1D')return B.filter(b=>nyDay(b.t)!==nyDay(now));const step=TF[CFG.tf].min*60000;return B.filter(b=>b.t+step<=now)};
@@ -94,7 +101,7 @@ async function pickContract(tk,s){try{const swing=TF[CFG.tf].swing,now=new Date(
     return{d,dl,mid,sp,vol:(r.day||{}).volume||0,oi:r.open_interest||0,iv:r.implied_volatility||.3,rank:sp*2+Math.abs(Math.abs(dl)-.5)-Math.log10((r.open_interest||0)+10)*.1}}).filter(x=>Math.abs(x.dl)>=.35&&Math.abs(x.dl)<=.65&&x.mid>0).sort((a,b)=>a.rank-b.rank);
   const b=rows[0];if(!b)return'';const T=Math.max((new Date(b.d.expiration_date+'T16:00:00-05:00')-now)/864e5,.05)/365,hold=swing?3/365:2/24/365;
   const K=b.d.strike_price,v=x=>bs(x,K,T-hold,b.iv,call).p;
-  return{label:`${fmtExp(b.d.expiration_date)} $${K} ${call?'Call':'Put'}`,mid:b.mid,v1:v(s.t1),v2:v(s.t2),vs:v(s.stop),delta:b.dl,oi:b.oi,vol:b.vol,flow}}catch(e){return null}}
+  return{label:`${fmtExp(b.d.expiration_date)} $${K} ${call?'Call':'Put'}`,exp:b.d.expiration_date,mid:b.mid,v1:v(s.t1),v2:v(s.t2),vs:v(s.stop),delta:b.dl,oi:b.oi,vol:b.vol,flow}}catch(e){return null}}
 function volCheck(s,o){let pts=0;const parts=[`${tkName(s)}volume ${s.rvol.toFixed(1)}x avg`];if(s.rvol>=1.5)pts++;
   parts.push(`OBV ${s.obvOk?'confirms':'disagrees'}`);if(s.obvOk)pts++;
   if(o&&o.flow&&o.flow.tot>0){const pct=Math.round(100*(s.dir>0?o.flow.c:o.flow.p)/o.flow.tot);parts.push(`${s.dir>0?'calls':'puts'} ${pct}% of options volume`);if(pct>=55)pts++;
@@ -133,9 +140,42 @@ async function onSignal(tk,s){const id=`${tk}|${CFG.tf}|${s.t}|${s.dir}`;if(st.s
   if(open){if(open.dir===s.dir){saveSt();return}await exitPlan(open,s.entry,'Opposite signal fired')}
   const nm=`${tk} ${s.dir>0?'CALL':'PUT'}`;
   if(gate().locked){saveSt();return push('NO TRADE',`Skip ${nm}.\nYou already hit today's limit.\nNo more trades today.`,false)}
+  const cr=await chartReview(tk,s.dir);
+  if(cr&&cr.against===2&&env.CHART_FILTER!=='0'){console.log('skip',nm,'against daily+1h trend');saveSt();return}// wrong direction: skip
   const o=await pickContract(tk,s);
   g.L.push({tk,dir:s.dir,kind:s.kind,score:s.score,entry:s.entry,stop:s.stop,t1:s.t1,t2:s.t2,t:s.t,st:'open',r:null,opt:o});saveSt();
-  await push(`BUY ${nm}`,buyMsg(tk,s,o),true)}
+  const ctx=await context(tk,o&&o.exp);
+  await push(`BUY ${nm}`,[buyMsg(tk,s,o),chartLines(cr,s.dir),ctx].filter(Boolean).join('\n'),true)}
+
+/* ---------- chart review, news, earnings ---------- */
+const agoTxt=t=>{const m=(Date.now()-t)/60000;return m<60?Math.max(1,Math.round(m))+'m ago':m<1440?Math.round(m/60)+'h ago':Math.round(m/1440)+'d ago'};
+const trendWord=x=>x>0?'UP':x<0?'DOWN':'SIDEWAYS';
+async function chartReview(tk,dir){if(!CFG.alpKey)return null;try{
+  const[H,D]=await Promise.all([alpBars(tk,'1h',60).catch(()=>[]),alpBars(tk,'1D',420)]);if(D.length<60)return null;
+  const c=D.map(b=>b.c),n=c.length-1,s50=sma(c,50),e20=ema(c,20);
+  const daily=c[n]>s50[n]&&e20[n]>e20[n-5]?1:c[n]<s50[n]&&e20[n]<e20[n-5]?-1:0;
+  let hourly=0;if(H.length>60){const hc=H.map(b=>b.c),a=ema(hc,21),b=ema(hc,50),m=hc.length-1;hourly=a[m]>b[m]?1:-1}
+  const prev=D.slice(-21,-1),hi=Math.max(...prev.map(b=>b.h)),lo=Math.min(...prev.map(b=>b.l)),R=rsi(c)[n],px=c[n];
+  const agree=(daily===dir)+(hourly===dir),against=(daily===-dir)+(hourly===-dir);
+  const verdict=agree===2?'STRONG, daily and 1-hour trends agree':against===2?'AGAINST THE TREND, daily and 1-hour both point the other way':'MIXED, bigger timeframes not fully aligned';
+  const room=dir>0?(hi/px-1)*100:(1-lo/px)*100;
+  return{daily,hourly,hi,lo,R,px,agree,against,verdict,room}}catch(e){console.error('chart',tk,e.message);return null}}
+function chartLines(cr,dir){if(!cr)return'';const L=[`Chart review: ${cr.verdict}`,`Daily trend ${trendWord(cr.daily)} · 1-hour trend ${trendWord(cr.hourly)} · daily RSI ${cr.R.toFixed(0)}`,`20-day support ${f2(cr.lo)} · resistance ${f2(cr.hi)}`];
+  if(cr.room>=0&&cr.room<1)L.push(dir>0?'Right under resistance: little room to run.':'Right above support: little room to fall.');
+  if(dir>0&&cr.R>75)L.push('Daily RSI very high: stretched, chasing is risky.');if(dir<0&&cr.R<25)L.push('Daily RSI very low: oversold, bounce risk.');
+  return L.join('\n')}
+async function news(tk,n=2){if(!CFG.alpKey)return[];try{const j=await alp('/v1beta1/news',{symbols:tk,limit:n,start:new Date(Date.now()-3*864e5).toISOString(),sort:'desc'});
+  return(j.news||[]).map(x=>({h:String(x.headline||'').replace(/\s+/g,' ').trim(),t:new Date(x.created_at).getTime()})).filter(x=>x.h)}catch(e){return[]}}
+const newsLines=a=>a.length?'News:\n'+a.map(x=>`• ${agoTxt(x.t)}: ${x.h.length>95?x.h.slice(0,92)+'...':x.h}`).join('\n'):'News: no headlines in the last 3 days';
+let EARN=null;
+async function loadEarnings(){const d=today();if(st.earn&&st.earn.d===d){EARN=st.earn.m;return EARN}const m={};let ok=0;
+  for(let i=0;i<16;i++){const day=new Date(Date.now()+i*864e5),wd=day.toLocaleDateString('en-US',{timeZone:'America/New_York',weekday:'short'});if(wd==='Sat'||wd==='Sun')continue;const ds=ymd(day);
+    try{const r=await fetch(`https://api.nasdaq.com/api/calendar/earnings?date=${ds}`,{headers:{'User-Agent':'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15','Accept':'application/json, text/plain, */*'},signal:AbortSignal.timeout(8000)});
+      if(!r.ok)continue;const j=await r.json();ok++;for(const row of ((j.data||{}).rows||[]))if(row.symbol&&!m[row.symbol])m[row.symbol]=[ds,/pre/i.test(row.time||'')?'before the open':/after/i.test(row.time||'')?'after the close':'time not set']}catch(e){}}
+  if(ok){st.earn={d,m};saveSt()}EARN=m;return m}
+async function earnLine(tk,optExp){try{const m=EARN||await loadEarnings();const e=m[tk];if(!e)return'';const days=Math.round((new Date(e[0]+'T12:00:00Z')-new Date(ymd(new Date())+'T12:00:00Z'))/864e5);
+  return`Earnings: ${fmtExp(e[0])} (${e[1]})${days===0?', TODAY':days===1?', TOMORROW':`, in ${days} days`}${optExp&&e[0]<=optExp?'. That is before your option expires, so expect a big move and an IV drop afterwards.':''}`}catch(e){return''}}
+async function context(tk,optExp,nNews=2){const[nw,el]=await Promise.all([news(tk,nNews),earnLine(tk,optExp)]);return[el,newsLines(nw)].filter(Boolean).join('\n')}
 
 /* ---------- unusual options activity ---------- */
 async function getUrl(u,tries=3){u=new URL(u);u.searchParams.set('apiKey',CFG.key);const r=await fetch(u);if(r.status===429&&tries>0){await sleep(13000);return getUrl(u,tries-1)}if(!r.ok)throw new Error(`${r.status} ${(await r.text()).slice(0,140)}`);return r.json()}
@@ -146,7 +186,7 @@ async function chainAll(tk){const now=new Date(),q={'expiration_date.gte':ymd(no
   while(j.next_url&&++pages<15){j=await getUrl(j.next_url);rows.push(...(j.results||[]))}
   return{px,rows}}
 const money=x=>x>=1e6?'$'+(x/1e6).toFixed(1)+'M':'$'+Math.round(x/1e3)+'K';
-function uoaHits(tk,px,rows,now=Date.now()){const out=[];
+function uoaHits(tk,px,rows,now=Date.now()){const out=[],chainVol=rows.reduce((a,r)=>a+((r.day||{}).volume||0),0);
   for(const r of rows){const d=r.details||{},day=r.day||{},q=r.last_quote||{},lt=r.last_trade||{},g=r.greeks||{};
     const vol=day.volume||0,oi=r.open_interest||0;if(!d.ticker||vol<CFG.uoaVol||oi<CFG.uoaOI||vol<CFG.uoaRatio*oi)continue;
     const px1=day.vwap||lt.price||day.close||0,prem=vol*px1*100;if(prem<CFG.uoaPrem)continue;
@@ -154,14 +194,14 @@ function uoaHits(tk,px,rows,now=Date.now()){const out=[];
     const last=lt.price||day.close||0,bid=q.bid||0,ask=q.ask||0,sp=ask-bid;let side='side unknown',dirn=0;
     if(ask>0&&last>0){if(last>=ask-.25*sp){side='at the ask (buyers)';dirn=call?1:-1}else if(last<=bid+.25*sp){side='at the bid (sellers)';dirn=call?-1:1}else side='near mid'}
     const read=dirn>0?'Bullish: aggressive call buying':dirn<0?(call?'Bearish: calls being sold':'Bearish: aggressive put buying'):(call?'Heavy call activity, direction unconfirmed':'Heavy put activity, direction unconfirmed');
-    out.push({tk,sym:d.ticker,call,K:d.strike_price,exp:d.expiration_date,dte,vol,oi,ratio:vol/oi,prem,px1,iv:r.implied_volatility||0,delta:g.delta,side,read,upx:px})}
+    out.push({tk,sym:d.ticker,call,K:d.strike_price,exp:d.expiration_date,dte,vol,oi,ratio:vol/oi,prem,px1,iv:r.implied_volatility||0,delta:g.delta,side,read,upx:px,share:chainVol?vol/chainVol:0})}
   return out.sort((a,b)=>b.prem-a.prem)}
 function uoaMsg(h){const mny=h.upx?((h.call?h.K/h.upx-1:1-h.K/h.upx)*100):null;
-  return`${fmtExp(h.exp)} $${h.K} ${h.call?'Call':'Put'} (${h.dte===0?'expires today':`expires in ${h.dte}d`})\nVolume ${h.vol.toLocaleString()} vs OI ${h.oi.toLocaleString()} (${h.ratio.toFixed(1)}x)\nPremium ~${money(h.prem)} · avg price $${h.px1.toFixed(2)}${h.iv?` · IV ${Math.round(h.iv*100)}%`:''}${h.delta!=null?` · delta ${(+h.delta).toFixed(2)}`:''}\n${h.upx?`${h.tk} ${f2(h.upx)} · strike ${Math.abs(mny).toFixed(1)}% ${mny>=0?'out of':'in'} the money\n`:''}Traded ${h.side}\nRead: ${h.read}\n(Options data 15 min delayed. Not a trade signal by itself.)`}
+  return`${fmtExp(h.exp)} $${h.K} ${h.call?'Call':'Put'} (${h.dte===0?'expires today':`expires in ${h.dte}d`})\nVolume ${h.vol.toLocaleString()} vs OI ${h.oi.toLocaleString()} (${h.ratio.toFixed(1)}x)\nVolume analysis: ${h.ratio>=5?'VERY HEAVY':h.ratio>=2?'HEAVY':'ABOVE NORMAL'}, ${h.ratio.toFixed(1)}x open interest${h.share?`, ${(h.share*100).toFixed(0)}% of all ${h.tk} options volume today`:''}\nPremium ~${money(h.prem)} · avg price $${h.px1.toFixed(2)}${h.iv?` · IV ${Math.round(h.iv*100)}%`:''}${h.delta!=null?` · delta ${(+h.delta).toFixed(2)}`:''}\n${h.upx?`${h.tk} ${f2(h.upx)} · strike ${Math.abs(mny).toFixed(1)}% ${mny>=0?'out of':'in'} the money\n`:''}Traded ${h.side}\nRead: ${h.read}\n(Options data 15 min delayed. Not a trade signal by itself.)`}
 async function scanUOA(){const d=today();st.uoa=st.uoa||{};let sent=0;
   for(const tk of CFG.uoaWatch){try{const{px,rows}=await chainAll(tk);const hits=uoaHits(tk,px,rows);let n=0;
       for(const h of hits){if(n>=CFG.uoaMax)break;const key=d+'|'+h.sym,prev=st.uoa[key];if(prev&&h.vol<prev*2)continue;
-        st.uoa[key]=h.vol;n++;sent++;await push(`UNUSUAL ${h.call?'CALLS':'PUTS'} ${tk}`,uoaMsg(h),h.call)}}
+        st.uoa[key]=h.vol;n++;sent++;const ctx=await context(tk,h.exp,1);await push(`UNUSUAL ${h.call?'CALLS':'PUTS'} ${tk}`,uoaMsg(h).replace('\n(Options data',`\n${ctx}\n(Options data`),h.call)}}
     catch(e){console.error('UOA',tk,e.message)}}
   for(const k of Object.keys(st.uoa))if(!k.startsWith(d))delete st.uoa[k];saveSt();return sent}
 
@@ -173,11 +213,25 @@ async function finraShort(){// previous trading day's FINRA consolidated short v
     try{const r=await fetch(`https://cdn.finra.org/equity/regsho/daily/CNMSshvol${key}.txt`);if(!r.ok)continue;const m=new Map();
       for(const ln of (await r.text()).split('\n').slice(1)){const f=ln.split('|');if(f.length>=5&&+f[4]>0)m.set(f[1],{pct:100*(+f[2])/(+f[4]),day:key})}if(m.size)return m}catch(e){}}
   return new Map()}
+const dteOf=e=>Math.max(0,Math.round((new Date(e+'T16:00:00-05:00')-Date.now())/864e5));
+const volGrade=x=>x>=5?'VERY HEAVY':x>=2?'HEAVY':x>=1?'NORMAL':'LIGHT';
+function bestContract(px,rows,call){// most active near-the-money contract, 2-45 days out
+  const c=rows.map(r=>{const d=r.details||{},day=r.day||{};return{exp:d.expiration_date,K:d.strike_price,call:d.contract_type==='call',vol:day.volume||0,oi:r.open_interest||0}})
+    .filter(x=>x.exp&&x.call===call&&dteOf(x.exp)>=2&&dteOf(x.exp)<=45&&(!px||Math.abs(x.K/px-1)<=.2)&&(x.vol>0||x.oi>0))
+    .sort((a,b)=>b.vol-a.vol||b.oi-a.oi);return c[0]||null}
+async function attachOption(m,call){if(!CFG.key){m.optLine='Option contract: add POLYGON_KEY to see one';return}
+  if(m.price<1){m.optLine='Option contract: none (stock under $1 has no listed options)';return}
+  try{const{px,rows}=await chainAll(m.sym);if(!rows.length){m.optLine='Option contract: no listed options for this stock';return}
+    const u=uoaHits(m.sym,px||m.price,rows),h=u.filter(h=>h.call===call)[0]||u[0];
+    if(h){m.optLine=`Unusual option: ${fmtExp(h.exp)} $${h.K} ${h.call?'Call':'Put'} (expires in ${h.dte}d) · vol ${h.vol.toLocaleString()} vs OI ${h.oi.toLocaleString()} (${h.ratio.toFixed(1)}x) · ~${money(h.prem)}, traded ${h.side}`;return}
+    const b=bestContract(px||m.price,rows,call);
+    m.optLine=b?`Option to watch: ${fmtExp(b.exp)} $${b.K} ${b.call?'Call':'Put'} (expires in ${dteOf(b.exp)}d) · ${b.vol?`most active today: vol ${b.vol.toLocaleString()} vs OI ${b.oi.toLocaleString()}`:`highest open interest: OI ${b.oi.toLocaleString()}`}`:'Option contract: none near the current price'}
+  catch(e){m.optLine=/40[13]/.test(e.message)?'Option contract: unavailable (check POLYGON_KEY or options plan)':'Option contract: could not load options data'}}
 const fmtVol=x=>x>=1e9?(x/1e9).toFixed(1)+'B':x>=1e6?(x/1e6).toFixed(1)+'M':x>=1e3?Math.round(x/1e3)+'K':String(x);
 function moverMsg(m){const L=[];L.push(`Price $${m.price<1?m.price.toFixed(4):m.price.toFixed(2)}${m.price<5?' (penny stock)':''} · ${m.pct>0?'up':'down'} $${Math.abs(m.change).toFixed(2)} today`);
-  if(m.vol)L.push(`Volume ${fmtVol(m.vol)} today${m.avg?` (${(m.vol/m.avg).toFixed(1)}x normal)`:''}`);else if(m.avg)L.push(`Normal daily volume ${fmtVol(m.avg)}`);
+  if(m.vol)L.push(m.avg?`Volume analysis: ${volGrade(m.vol/m.avg)}, ${fmtVol(m.vol)} shares today = ${(m.vol/m.avg).toFixed(1)}x normal`:`Volume: ${fmtVol(m.vol)} shares today`);else if(m.avg)L.push(`Volume: normal day is ${fmtVol(m.avg)} shares (today's total not out yet)`);
   if(m.short)L.push(`Short volume (${m.short.day.slice(4,6)}/${m.short.day.slice(6)}): ${m.short.pct.toFixed(0)}% of trades${m.short.pct>=60?' (heavy shorting)':m.short.pct<=30?' (light shorting)':''}`);
-  if(m.opt)L.push(`Unusual options: ${fmtExp(m.opt.exp)} $${m.opt.K} ${m.opt.call?'Call':'Put'}, vol ${m.opt.vol.toLocaleString()} vs OI ${m.opt.oi.toLocaleString()}, ~${money(m.opt.prem)}, traded ${m.opt.side}`);
+  if(m.optLine)L.push(m.optLine);
   if(m.pct>0&&m.short&&m.short.pct>=60)L.push('Possible short squeeze: price ripping while shorting is heavy.');
   L.push(m.price<5?'Caution: penny stocks can reverse 30-50% in minutes. Not a buy signal.':'Not a buy signal by itself. Check news and the chart.');
   return L.join('\n')}
@@ -194,9 +248,10 @@ async function scanMovers(){if(!CFG.alpKey)return 0;const d=today();st.mov=st.mo
   for(const x of fresh.sort((a,b)=>Math.abs(b.percent_change)-Math.abs(a.percent_change)).slice(0,8)){
     const m={sym:x.symbol,pct:x.percent_change,price:x.price,change:x.change,vol:volMap.get(x.symbol)||0,avg:avg[x.symbol]||0,short:shorts.get(x.symbol)};
     if(m.avg&&m.avg<CFG.movMinVol&&m.vol<1e6)continue;// skip illiquid junk
-    if(CFG.key&&m.price>=2){try{const{px,rows}=await chainAll(m.sym);const h=uoaHits(m.sym,px,rows).filter(h=>m.pct>0?h.call:!h.call)[0]||uoaHits(m.sym,px,rows)[0];if(h)m.opt=h}catch(e){}}
+    await attachOption(m,m.pct>0);
     st.mov[d+'|'+m.sym+'|'+Math.sign(m.pct)]=m.pct;sent++;
-    await push(`${m.pct>0?'PUMPING':'DUMPING'} ${m.sym} ${m.pct>0?'+':''}${m.pct.toFixed(1)}%`,moverMsg(m),m.pct>0)}
+    const ctx=await context(m.sym,null,2);const mm=moverMsg(m).split('\n'),last=mm.pop();
+    await push(`${m.pct>0?'PUMPING':'DUMPING'} ${m.sym} ${m.pct>0?'+':''}${m.pct.toFixed(1)}%`,[...mm,ctx,last].join('\n'),m.pct>0)}
   for(const k of Object.keys(st.mov))if(!k.startsWith(d))delete st.mov[k];saveSt();return sent}
 
 /* ---------- pre-market gappers (penny stocks incl.) ---------- */
@@ -218,10 +273,12 @@ async function scanPremarket(){if(!CFG.alpKey)return 0;const d=today();st.pre=st
   const shorts=fresh.length?await finraShort():new Map();let sent=0;
   for(const h of fresh){st.pre[d+'|'+h.sym]=h.pct;sent++;const sh=shorts.get(h.sym);
     const L=[`Pre-market price $${h.price<1?h.price.toFixed(4):h.price.toFixed(2)}${h.price<5?' (penny stock)':''} · yesterday's close $${h.prevClose<1?h.prevClose.toFixed(4):h.prevClose.toFixed(2)}`,
-      h.preVol?`Pre-market volume ${fmtVol(h.preVol)} · yesterday's volume ${fmtVol(h.prevVol)}`:`Yesterday's volume ${fmtVol(h.prevVol)}`];
+      h.preVol?`Volume analysis: ${volGrade(h.preVol/h.prevVol*4)}, ${fmtVol(h.preVol)} shares pre-market = ${Math.round(100*h.preVol/h.prevVol)}% of yesterday's full day (${fmtVol(h.prevVol)})`:`Volume: yesterday ${fmtVol(h.prevVol)} shares (pre-market total not out yet)`];
+    await attachOption(h,h.pct>0);if(h.optLine)L.push(h.optLine);
     if(sh)L.push(`Short volume (${sh.day.slice(4,6)}/${sh.day.slice(6)}): ${sh.pct.toFixed(0)}% of trades${sh.pct>=60?' (heavy shorting)':''}`);
     if(h.pct>0&&sh&&sh.pct>=60)L.push('Possible squeeze setup: gapping up with heavy shorting.');
     L.push('Pre-market gaps often fade at the 9:30 open. Wait for the first 5-15 minutes before acting. Not a buy signal.');
+    const ctx=await context(h.sym,null,2),lastL=L.pop();L.push(ctx,lastL);
     await push(`PREMARKET ${h.sym} ${h.pct>0?'+':''}${h.pct.toFixed(1)}%`,L.join('\n'),h.pct>0)}
   for(const k of Object.keys(st.pre))if(!k.startsWith(d))delete st.pre[k];saveSt();return sent}
 
@@ -231,7 +288,8 @@ const cache=new Map();
 async function tick(){const {hm,weekday}=etParts();if(!weekday)return;const d=today();
   if(hm>='09:00'&&hm<'09:30'&&!st.sent['pre'+d]){st.sent['pre'+d]=1;saveSt();
     const lines=[];for(const tk of CFG.watch){try{const B=closedOnly(await bars(tk));cache.set(tk,B);const r=analyze(B,TF[CFG.tf].swing);lines.push(`${tk} ${r.now.long>=r.now.short?'bull':'bear'} ${Math.max(r.now.long,r.now.short)}`)}catch(e){lines.push(`${tk} error`)}await sleep(300)}
-    await push('GOOD MORNING',`Bot is on. Watching ${CFG.watch.length} tickers on ${CFG.tf} charts.\nToday's rules: max ${CFG.maxT} trades, stop after ${CFG.maxL} losses.\nBias: ${lines.join(', ')}\nNo alert = no trade.`,true)}
+    const em=await loadEarnings().catch(()=>({})),up=CFG.watch.filter(t=>em[t]).map(t=>`${t} ${fmtExp(em[t][0])} (${em[t][1]})`);
+    await push('GOOD MORNING',`Bot is on. Watching ${CFG.watch.length} tickers on ${CFG.tf} charts.\nToday's rules: max ${CFG.maxT} trades, stop after ${CFG.maxL} losses.\nBias: ${lines.join(', ')}${up.length?`\nEarnings coming up: ${up.join(', ')}`:''}\nNo alert = no trade.`,true)}
   if(hm>='16:05'&&hm<'16:30'&&!st.sent['eod'+d]){st.sent['eod'+d]=1;saveSt();const L=plans(),tot=L.filter(p=>p.r!=null).reduce((a,p)=>a+p.r,0);
     await push('MARKET CLOSED',L.length?`Today: ${L.length} trades\n${L.map(p=>`${p.tk} ${p.r==null?'still open':(p.r>0?'+':'')+p.r+'R'}`).join('\n')}\nTotal: ${tot>=0?'+':''}${tot.toFixed(2)}R`:'No trades today. Waiting was the right call.',true)}
   const scanDue=Date.now()-(st.lastScan||0)>=4*60000;if(scanDue&&hm>='08:00'&&hm<'16:10')st.lastScan=Date.now();
@@ -265,6 +323,8 @@ if(process.argv.includes('--ping')){const L=['Signal bot is connected.'];
     try{const a=await alpTrade('/v2/assets',{status:'active',asset_class:'us_equity'});L.push('Pre-market scan (Alpaca): OK, '+a.length+' stocks')}catch(e){L.push('Pre-market scan (Alpaca): ERROR '+e.message.slice(0,60))}}
   else L.push('Alpaca keys: MISSING (no PUMPING/DUMPING/PREMARKET alerts)');
   await push('TEST ALERT',L.join('\n'),true);process.exit(0)}
+if(process.argv.includes('--test-buy')){const tk=process.argv[process.argv.indexOf('--test-buy')+1]||'SPY';const B=await bars(tk);const r=analyze(B,TF[CFG.tf].swing);const n=B.length-1,A=r.sigs.at(-1);
+  const dir=A?A.dir:1,e=B[n].c,rr=1.5*(A?Math.abs(A.entry-A.stop)/1.5:e*.01);await onSignal(tk,{i:n,t:Date.now(),dir,kind:'Test',score:80,entry:e,stop:e-dir*rr,t1:e+dir*rr,t2:e+dir*2*rr,rvol:1.8,obvOk:true});process.exit(0)}
 if(process.argv.includes('--premarket')){const n=await scanPremarket();console.log('Premarket alerts sent:',n);process.exit(0)}
 if(!CFG.key){console.error('Set POLYGON_KEY');process.exit(1)}
 if(process.argv.includes('--movers')){const n=await scanMovers();console.log('Mover alerts sent:',n);process.exit(0)}
