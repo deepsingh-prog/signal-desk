@@ -475,7 +475,7 @@ $('chips').addEventListener('click',e=>{const b=e.target.closest('button');if(b)
 $('feed').addEventListener('click',e=>{const g=e.target.closest('.go');if(g){load(g.dataset.tk);window.scrollTo({top:0,behavior:'smooth'});return}const c=e.target.closest('.al');if(c)c.classList.toggle('open')});
 let toastT;function toast(a){const el=$('toast');el.innerHTML=`<b>${esc(a.kind)} ${esc(a.tk)} ${esc(a.move)}</b>${a.exp?`<div>${esc(a.exp)} · $${esc(a.K)} ${esc(a.cp)}</div>`:''}<div>${esc((a.exp?a.msg.split('\n')[1]:a.msg.split('\n')[0])||'')}</div>`;el.dataset.tk=a.tk;el.classList.add('show');clearTimeout(toastT);toastT=setTimeout(()=>el.classList.remove('show'),10000)}
 $('toast').addEventListener('click',e=>{const tk2=e.currentTarget.dataset.tk;e.currentTarget.classList.remove('show');if(tk2)load(tk2)});
-function addAlert(m,isLive){const a=parseAlert(m);if(feed.some(x=>x.id===a.id))return false;feed.push(a);feed.sort((x,y)=>y.t-x.t);feed=feed.slice(0,300);saveFeed();
+function addAlert(m,isLive){const a=parseAlert(m);if(feed.some(x=>x.id===a.id||(x.title===a.title&&x.msg===a.msg)))return false;feed.push(a);feed.sort((x,y)=>y.t-x.t);feed=feed.slice(0,300);saveFeed();
   if(isLive){toast(a);beep(a.cls!=='sell');try{if(Notification.permission==='granted')new Notification(a.title,{body:a.msg})}catch(e){}renderFeed();renderNow();setTimeout(loadBot,90000)}return true}
 let es=null;
 const topicName=()=>String(S.ntfy||'').trim().replace(/^.*ntfy\.sh\//i,'').replace(/[^A-Za-z0-9_-]/g,'');
@@ -488,7 +488,7 @@ async function feedConnect(){if(es){es.close();es=null}renderFeed();if(!S.ntfy){
     fst(`Topic <b>${esc(tn)}</b> · ${total} new alert${total===1?'':'s'} found · checked ${new Date().toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'})}${!feed.length?'<br>If your phone got alerts but this says 0, the topic name above does not match the one in the ntfy app.':''} <button id="fchk" style="min-height:36px;margin-left:6px">Check now</button>`)}
   catch(e){fst(`Could not reach ntfy (${esc(e.message)}). Check your internet. <button id="fchk" style="min-height:36px">Retry</button>`)}
   try{es=new EventSource(`https://ntfy.sh/${topic}/sse`);es.onerror=()=>{};es.onmessage=e=>{try{const m=JSON.parse(e.data);if(m.event==='message')addAlert(m,true)}catch(x){}}}catch(e){}}
-async function loadBot(){if(!botMode()||!S.repo)return;try{const r=await fetch(`https://raw.githubusercontent.com/${S.repo}/main/signal-bot-state.json?t=${Date.now()}`,{cache:'no-store'});if(r.ok){BOT=await r.json();renderToday();renderNow();renderProgress()}}catch(e){}}
+async function loadBot(){if(!botMode()||!S.repo)return;try{const r=await fetch(`https://raw.githubusercontent.com/${S.repo}/main/signal-bot-state.json?t=${Date.now()}`,{cache:'no-store'});if(r.ok){BOT=await r.json();let n=0;for(const m of (BOT.alerts||[]))if(Date.now()/1000-m.time<86400&&addAlert({...m,event:'message'},false))n++;if(n){renderFeed();renderNow()}renderToday();renderNow();renderProgress()}}catch(e){}}
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){feedConnect();loadBot()}});
 setInterval(()=>{renderFeed()},60000);setInterval(loadBot,60000);
 
