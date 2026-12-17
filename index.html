@@ -350,7 +350,7 @@ let lastErr='';
 function renderNow(){const el=$('now');if(!el)return;if(lastErr&&live()){el.className='now stop';el.innerHTML=`<div class="big">DATA PROBLEM</div><div class="what">${esc(lastErr)}</div><div class="when">Tap Settings to check your key. Alerts are paused until data loads.</div>`;return}const g=gateState(),open=g.L.filter(p=>p.st!=='closed');let cls='',big='WAIT',what='No setup right now. Do nothing.\nYou\'ll get an alert when it\'s time to buy.',when='';
   const nm=p=>`${p.tk} ${p.dir>0?'CALL':'PUT'}`;
   const la=botMode()?feed.find(a=>a.group!=='Info'):lastAct;
-  if(la&&Date.now()-la.t<15*60000){cls=/^(BUY|PUMPING|UNUSUAL CALLS)/.test(la.title)?'buy':/^(SELL|DUMPING|UNUSUAL PUTS)/.test(la.title)?'sell':'stop';big=la.title;what=la.msg;when='Alert at '+new Date(la.t).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'})}
+  if(la&&Date.now()-la.t<15*60000){cls=/^(LOTTO SELL|SELL|DUMPING|UNUSUAL PUTS)/.test(la.title)?'sell':/^(BUY|PUMPING|UNUSUAL CALLS|LOTTO)/.test(la.title)?'buy':'stop';big=la.title;what=la.msg;when='Alert at '+new Date(la.t).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'})}
   else if(open.length){const p=open.at(-1),B=store.get(p.tk),px=B&&B.at(-1).c;cls='hold';big='HOLD '+nm(p);
     what=(p.opt?p.opt.label+'\n':'')+(p.st==='t1'?`Half already sold.\nSell the rest when ${p.tk} hits: ${f2(p.t2)}${p.opt?` (~$${f2(p.opt.v2)})`:''}\nGet out at breakeven: ${f2(p.entry)}`:`Sell half when ${p.tk} hits: ${f2(p.t1)}${p.opt?` (~$${f2(p.opt.v1)})`:''}\nGet out if ${p.tk} hits: ${f2(p.stop)}${p.opt?` (~$${f2(p.opt.vs)})`:''}`)+(px?`\n${p.tk} now: ${f2(px)}`:'');if(open.length>1)when=`${open.length} open trades. See Today's plan.`}
   else if(g.locked){cls='stop';big='DONE FOR TODAY';what='You hit your daily limit. No more trades.\nClose the app and come back tomorrow.'}
@@ -460,12 +460,12 @@ $('notif').onclick=async()=>{try{const p=await Notification.requestPermission();
 /* ---------- live alerts feed (reads the bot's ntfy topic) ---------- */
 let feed=[];try{feed=JSON.parse(localStorage.getItem('sd.feed')||'[]')}catch(e){}
 const saveFeed=()=>{try{localStorage.setItem('sd.feed',JSON.stringify(feed.slice(0,300)))}catch(e){}};
-const KINDS=[['SELL HALF','sell','Trades'],['SELL ALL','sell','Trades'],['BUY','buy','Trades'],['NO TRADE','stop','Trades'],['UNUSUAL CALLS','buy','Unusual'],['UNUSUAL PUTS','sell','Unusual'],['PREMARKET','stop','Movers'],['PUMPING','buy','Movers'],['DUMPING','sell','Movers'],['GOOD MORNING','info','Info'],['MARKET CLOSED','info','Info'],['TEST ALERT','info','Info']];
+const KINDS=[['LOTTO SELL HALF','sell','Lotto'],['LOTTO SELL ALL','sell','Lotto'],['LOTTO','buy','Lotto'],['SELL HALF','sell','Trades'],['SELL ALL','sell','Trades'],['BUY','buy','Trades'],['NO TRADE','stop','Trades'],['UNUSUAL CALLS','buy','Unusual'],['UNUSUAL PUTS','sell','Unusual'],['PREMARKET','stop','Movers'],['PUMPING','buy','Movers'],['DUMPING','sell','Movers'],['GOOD MORNING','info','Info'],['MARKET CLOSED','info','Info'],['TEST ALERT','info','Info']];
 function parseAlert(m){const t=String(m.title||'').trim(),k=KINDS.find(k=>t.startsWith(k[0]))||[t.split(' ')[0]||'ALERT','info','Info'];
   const w=t.slice(k[0].length).trim().split(/\s+/),tkr=/^[A-Z][A-Z.]{0,5}$/.test(w[0]||'')?w[0]:'',msg=String(m.message||''),c=msg.match(/([A-Z][a-z]{2} \d{1,2}) \$([\d.]+) (Call|Put)/);
   return{id:String(m.id),t:(m.time||0)*1000,title:t,msg,kind:k[0],cls:k[1],group:k[2],tk:tkr,move:(w.find(x=>/%$/.test(x))||''),exp:c?c[1]:'',K:c?c[2]:'',cp:c?c[3]:''}}
 const ago=t=>{const s=(Date.now()-t)/1000;if(s<60)return'now';if(s<3600)return Math.floor(s/60)+'m ago';const d=new Date(t);return d.toDateString()===new Date().toDateString()?d.toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'}):d.toLocaleDateString('en-US',{month:'short',day:'numeric'})+' '+d.toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'})};
-let ff='All';const FF=['All','Trades','Unusual','Movers'];
+let ff='All';const FF=['All','Trades','Lotto','Unusual','Movers'];
 function renderFeed(){$('chips').innerHTML=FF.map(x=>`<button data-f="${x}" class="${x===ff?'on':''}">${x}</button>`).join('');
   const el=$('feed');if(!S.ntfy){el.innerHTML='<p class="mut">Add your ntfy topic in Settings (Bot alerts topic) to see the bot\'s alerts here live.</p>';return}
   const L=feed.filter(a=>ff==='All'||a.group===ff).slice(0,60);

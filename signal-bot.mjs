@@ -31,6 +31,13 @@ const CFG = {
   movPct: +(env.MOVER_MIN_PCT || 15),
   movMinPrice: +(env.MOVER_MIN_PRICE || 0.5),
   movMinVol: +(env.MOVER_MIN_AVG_VOLUME || 300000),
+  // 0DTE lotto: cheap same-day calls/puts on confirmed morning breakouts, hard daily budget
+  lotto: env.LOTTO !== '0',
+  lottoBudget: +(env.LOTTO_BUDGET || 500),
+  lottoTickets: +(env.LOTTO_TICKETS || 2),
+  lottoWatch: (env.LOTTO_WATCHLIST || 'SPY,QQQ,IWM,TSLA,NVDA,AAPL,AMZN,META,AMD,MSFT,GOOGL').split(',').map(s => s.trim().toUpperCase()).filter(Boolean),
+  lottoMin: +(env.LOTTO_MIN_PRICE || 0.10),
+  lottoMax: +(env.LOTTO_MAX_PRICE || 0.80),
 };
 const S = { min: CFG.min };
 const TF = { '5m': { min: 5, days: 10, mult: 5, span: 'minute', swing: false }, '15m': { min: 15, days: 20, mult: 15, span: 'minute', swing: false }, '1h': { min: 60, days: 60, mult: 1, span: 'hour', swing: true }, '1D': { min: 1440, days: 420, mult: 1, span: 'day', swing: true } };
@@ -311,6 +318,66 @@ async function scanPremarket(){if(!CFG.alpKey)return 0;const d=today();st.pre=st
     await push(`PREMARKET ${h.sym} ${h.pct>0?'+':''}${h.pct.toFixed(1)}%`,L.join('\n'),h.pct>0)}
   for(const k of Object.keys(st.pre))if(!k.startsWith(d))delete st.pre[k];saveSt();return sent}
 
+/* ---------- 0DTE lotto: cheap same-day calls/puts, $ budget per day ---------- */
+const etMin=t=>{const x=new Date(t).toLocaleTimeString('en-GB',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit'});return +x.slice(0,2)*60+ +x.slice(3)};
+const ptTime=t=>new Date(t).toLocaleTimeString('en-US',{timeZone:'America/Los_Angeles',hour:'numeric',minute:'2-digit'});
+const closeMs=()=>{const n=Date.now();return n+(960-etMin(n))*60000};// 4:00 PM ET today
+const lotBook=()=>{st.lotto=st.lotto||{};for(const k of Object.keys(st.lotto))if(k<ymd(new Date(Date.now()-10*864e5)))delete st.lotto[k];return(st.lotto[today()]=st.lotto[today()]||[])};
+const lotUsed=()=>lotBook().reduce((a,x)=>a+x.cost,0);
+const yrs=ms=>Math.max(ms,60000)/(365*864e5);
+function solveS(target,K,Tms,iv,call,lo,hi){for(let i=0;i<60;i++){const m=(lo+hi)/2,v=bs(m,K,yrs(Tms),iv,call).p;if((v<target)===call)lo=m;else hi=m}return(lo+hi)/2}
+async function lottoSignal(tk){const now=Date.now(),B=(await alpBars(tk,'5m',6)).filter(b=>b.t+300000<=now);if(B.length<40)return null;
+  const T=B.filter(b=>nyDay(b.t)===nyDay(now)&&etMin(b.t)>=570&&etMin(b.t)<960);if(T.length<7)return null;
+  const OR=T.filter(b=>etMin(b.t)<600),orHi=Math.max(...OR.map(b=>b.h)),orLo=Math.min(...OR.map(b=>b.l));
+  let pv=0,vv=0;for(const b of T){pv+=(b.h+b.l+b.c)/3*b.v;vv+=b.v}const vw=vv?pv/vv:T.at(-1).c;
+  const c=B.map(b=>b.c),e9=ema(c,9).at(-1),e21=ema(c,21).at(-1),L=B.at(-1),P=B.at(-2),avg=B.slice(-21,-1).reduce((a,b)=>a+b.v,0)/20,rvol=avg?L.v/avg:1;
+  if(etMin(L.t)<600)return null;
+  let dir=0;if(L.c>orHi&&P.c<=orHi&&L.c>vw&&e9>e21&&rvol>=1.5)dir=1;else if(L.c<orLo&&P.c>=orLo&&L.c<vw&&e9<e21&&rvol>=1.5)dir=-1;if(!dir)return null;
+  try{const H=await alpBars(tk,'1h',30),hc=H.map(b=>b.c);if(hc.length>60){const a=ema(hc,21).at(-1),b2=ema(hc,50).at(-1);if((a>b2?1:-1)===-dir)return null}}catch(e){}
+  return{dir,px:L.c,t:L.t,rvol,orHi,orLo,vw}}
+async function pickLotto(tk,g){const d0=ymd(new Date()),call=g.dir>0;
+  const j=await api(`/v3/snapshot/options/${encodeURIComponent(tk)}`,{expiration_date:d0,contract_type:call?'call':'put','strike_price.gte':(g.px*.96).toFixed(2),'strike_price.lte':(g.px*1.04).toFixed(2),limit:250});
+  const c=(j.results||[]).map(r=>{const d=r.details||{},q=r.last_quote||{},day=r.day||{},gr=r.greeks||{};return{sym:d.ticker,K:d.strike_price,exp:d.expiration_date,call,bid:q.bid||0,ask:q.ask||0,iv:r.implied_volatility||0,delta:gr.delta,vol:day.volume||0,oi:r.open_interest||0}})
+    .filter(x=>x.sym&&x.exp===d0&&(call?x.K>g.px:x.K<g.px)&&x.bid>0&&x.ask>0&&(x.ask-x.bid)/((x.ask+x.bid)/2)<=.25&&x.oi>=500&&x.vol>=300&&x.iv>0)
+    .map(x=>({...x,fair:bs(g.px,x.K,yrs(closeMs()-Date.now()),x.iv,call).p}))
+    .filter(x=>x.fair>=CFG.lottoMin&&x.fair<=CFG.lottoMax&&(x.delta==null||(Math.abs(x.delta)>=.1&&Math.abs(x.delta)<=.4)))
+    .sort((a,b)=>Math.abs(Math.abs(a.delta??.25)-.25)-Math.abs(Math.abs(b.delta??.25)-.25)||b.vol-a.vol);
+  return c[0]||null}
+async function scanLotto(){const L=lotBook();let sent=0;
+  for(const tk of CFG.lottoWatch){const left=CFG.lottoBudget-lotUsed();if(L.length>=CFG.lottoTickets||left<CFG.lottoMin*100)break;if(L.some(x=>x.tk===tk))continue;
+    let g;try{g=await lottoSignal(tk)}catch(e){console.error('lotto bars',tk,e.message);continue}if(!g)continue;
+    let o;try{o=await pickLotto(tk,g)}catch(e){console.error('lotto chain',tk,e.message);continue}if(!o){console.log('lotto: no 0DTE contract fits for',tk);continue}
+    const maxP=Math.round(o.fair*1.15*100)/100,ticket=Math.min(left,CFG.lottoBudget/CFG.lottoTickets),n=Math.floor(ticket/(maxP*100));if(n<1)continue;
+    const cost=Math.round(n*maxP*100),Tn=closeMs()-Date.now(),Tq=Math.max(Tn-20*60000,60000),call=o.call,span=g.px*.06;
+    const t1S=solveS(o.fair*2,o.K,Tq,o.iv,call,g.px-span,g.px+span),t2S=solveS(o.fair*4,o.K,Tq,o.iv,call,g.px-span,g.px+span),stopS=solveS(o.fair*.5,o.K,Tn,o.iv,call,g.px-span,g.px+span);
+    const tStop=Math.min(Date.now()+45*60000,closeMs()-30*60000);
+    const x={tk,sym:o.sym,K:o.K,exp:o.exp,call,iv:o.iv,n,maxP,fair:o.fair,cost,entryPx:g.px,t1S,t2S,stopS,tStop,t:Date.now(),st:'open',mult:null};L.push(x);saveSt();sent++;
+    const label=`${fmtExp(o.exp)} $${o.K} ${call?'Call':'Put'}`,used=lotUsed();
+    await push(`LOTTO ${tk} ${call?'CALL':'PUT'}`,[`${label} · 0DTE, expires today at 1:00 PM PT`,
+      `Buy: ${n} contract${n>1?'s':''} at up to $${maxP.toFixed(2)} (about $${cost})`,
+      `Lotto budget: $${used} of $${CFG.lottoBudget} used today${L.length<CFG.lottoTickets&&CFG.lottoBudget-used>=CFG.lottoMin*100?` · ${CFG.lottoTickets-L.length} ticket left`:' · DONE for today'}`,
+      `Why: ${tk} ${call?'broke above':'broke below'} the opening range (${fp(call?g.orHi:g.orLo)}) on ${g.rvol.toFixed(1)}x volume, ${call?'above':'below'} VWAP ${fp(g.vw)}, 1-hour trend not against it`,
+      `Sell half at ~$${(o.fair*2).toFixed(2)} (2x, +100%) when ${tk} hits ${fp(t1S)}`,
+      `Sell the rest at ~$${(o.fair*4).toFixed(2)} (4x, +300%) when ${tk} hits ${fp(t2S)}`,
+      `Cut at ~$${(o.fair*.5).toFixed(2)} (-50%) if ${tk} ${call?'drops':'rises'} to ${fp(stopS)}`,
+      `Time stop: sell by ${ptTime(tStop)} PT if it hasn't worked (time decay)`,
+      `Volume: breakout bar ${g.rvol.toFixed(1)}x avg · contract vol ${o.vol.toLocaleString()} vs OI ${o.oi.toLocaleString()} · spread ${Math.round(100*(o.ask-o.bid)/((o.ask+o.bid)/2))}% · IV ${Math.round(o.iv*100)}%${o.delta!=null?` · delta ${Math.abs(o.delta).toFixed(2)}`:''}`,
+      `Options quotes are 15 min delayed: check the live ask and use a limit order at or below $${maxP.toFixed(2)}.`,
+      `Most lottos expire worthless. Only money you can afford to lose.`].join('\n'),true)}
+  return sent}
+async function checkLotto(){const L=lotBook().filter(x=>x.st!=='closed');if(!L.length)return;
+  let snap={};try{const j=await alp('/v2/stocks/snapshots',{symbols:[...new Set(L.map(x=>x.tk))].join(','),feed:'iex'});snap=j.snapshots||j||{}}catch(e){console.error('lotto price',e.message);return}
+  const hm=etMin(Date.now());
+  for(const x of L){const px=snap[x.tk]&&snap[x.tk].latestTrade&&snap[x.tk].latestTrade.p;if(!px)continue;const D=x.call?1:-1,label=`${fmtExp(x.exp)} $${x.K} ${x.call?'Call':'Put'}`;
+    const est=()=>bs(px,x.K,yrs(closeMs()-Date.now()),x.iv,x.call).p/x.fair;
+    const close=async(why,m)=>{const wasHalf=x.st==='half';x.mult=wasHalf?(2+m)/2:m;x.st='closed';x.out=Date.now();saveSt();const pl=Math.round(x.cost*(x.mult-1));
+      await push(`LOTTO SELL ALL ${x.tk}`,`Sell ${wasHalf?'the rest':'all'} of your ${label} now (${x.tk} ${fp(px)})\nWhy: ${why}\nEstimated result: ${x.mult.toFixed(1)}x, ${pl>=0?'+':'-'}$${Math.abs(pl)} on $${x.cost}\nLotto budget used today: $${lotUsed()} of $${CFG.lottoBudget}`,m>=1)};
+    if(x.st==='open'){if(D*(px-x.stopS)<=0){await close('stop hit, the breakout failed (-50%)',Math.max(.05,Math.min(est(),.6)));continue}
+      if(D*(px-x.t1S)>=0){x.st='half';saveSt();await push(`LOTTO SELL HALF ${x.tk}`,`Sell HALF of your ${label} now, it's about 2x (~$${(x.fair*2).toFixed(2)})\n${x.tk} hit ${fp(x.t1S)}\nLet the rest run to ~$${(x.fair*4).toFixed(2)} (${x.tk} ${fp(x.t2S)}). If ${x.tk} falls back to ${fp(x.entryPx)}, sell the rest.`,true);continue}
+      if(Date.now()>=x.tStop){await close("time stop: the move didn't come and time decay is eating it",Math.max(.05,est()));continue}}
+    else if(x.st==='half'){if(D*(px-x.t2S)>=0){await close('target 2 hit (4x)',4);continue}if(D*(px-x.entryPx)<=0){await close('price fell back to your entry, lock in the half you sold',Math.max(.05,est()));continue}}
+    if(hm>=930&&x.st!=='closed')await close('3:30 PM ET hard exit, never hold a lotto into the close',Math.max(.05,est()))}}
+
 /* ---------- schedule ---------- */
 const etParts=()=>{const d=new Date(),wd=d.toLocaleDateString('en-US',{timeZone:'America/New_York',weekday:'short'}),hm=d.toLocaleTimeString('en-GB',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit'});return{wd,hm,weekday:!['Sat','Sun'].includes(wd)}};
 const cache=new Map();
@@ -320,10 +387,13 @@ async function tick(){const {hm,weekday}=etParts();if(!weekday)return;const d=to
     const em=await loadEarnings().catch(()=>({})),up=CFG.watch.filter(t=>em[t]).map(t=>`${t} ${fmtExp(em[t][0])} (${em[t][1]})`);
     await push('GOOD MORNING',`Bot is on. Watching ${CFG.watch.length} tickers on ${CFG.tf} charts.\nToday's rules: max ${CFG.maxT} trades, stop after ${CFG.maxL} losses.\nBias: ${lines.join(', ')}${up.length?`\nEarnings coming up: ${up.join(', ')}`:''}\nNo alert = no trade.`,true)}
   if(hm>='16:05'&&hm<'16:30'&&!st.sent['eod'+d]){st.sent['eod'+d]=1;saveSt();const L=plans(),tot=L.filter(p=>p.r!=null).reduce((a,p)=>a+p.r,0);
-    await push('MARKET CLOSED',L.length?`Today: ${L.length} trades\n${L.map(p=>`${p.tk} ${p.r==null?'still open':(p.r>0?'+':'')+p.r+'R'}`).join('\n')}\nTotal: ${tot>=0?'+':''}${tot.toFixed(2)}R`:'No trades today. Waiting was the right call.',true)}
+    const X=lotBook(),lpl=X.reduce((a,x)=>a+(x.mult!=null?x.cost*(x.mult-1):-x.cost),0),lline=X.length?`\nLotto: ${X.length} ticket${X.length>1?'s':''}, $${lotUsed()} used, estimated ${lpl>=0?'+':'-'}$${Math.abs(Math.round(lpl))}`:'';
+    await push('MARKET CLOSED',(L.length?`Today: ${L.length} trades\n${L.map(p=>`${p.tk} ${p.r==null?'still open':(p.r>0?'+':'')+p.r+'R'}`).join('\n')}\nTotal: ${tot>=0?'+':''}${tot.toFixed(2)}R`:'No trades today. Waiting was the right call.')+lline,true)}
   const scanDue=Date.now()-(st.lastScan||0)>=4*60000;if(scanDue&&hm>='08:00'&&hm<'16:10')st.lastScan=Date.now();
   if(scanDue&&hm>='08:00'&&hm<'09:26'){try{await scanPremarket()}catch(e){console.error('Premarket',e.message)}}
   if(hm<'09:30'||hm>='16:00')return;
+  if(CFG.lotto&&CFG.key&&CFG.alpKey){try{await checkLotto()}catch(e){console.error('lotto check',e.message)}
+    const lb=Math.floor((Date.now()-20000)/300000);if(hm>='10:05'&&hm<'13:30'&&lb!==st.lottoBucket){st.lottoBucket=lb;try{await scanLotto()}catch(e){console.error('lotto scan',e.message)}}}
   if(scanDue&&hm>='09:35'&&hm<'16:00'){try{await scanMovers()}catch(e){console.error('Movers',e.message)}}
   if(scanDue&&CFG.uoa&&hm>='09:45'&&hm<'16:10'){try{await scanUOA()}catch(e){console.error('UOA',e.message)}}
   const step=TF[CFG.tf].min*60000,bucket=CFG.tf==='1D'?(hm>='09:31'?d:-1):Math.floor((Date.now()-20000)/step);
@@ -356,6 +426,7 @@ if(process.argv.includes('--test-buy')){const tk=process.argv[process.argv.index
   const dir=A?A.dir:1,e=B[n].c,rr=1.5*(A?Math.abs(A.entry-A.stop)/1.5:e*.01);await onSignal(tk,{i:n,t:Date.now(),dir,kind:'Test',score:80,entry:e,stop:e-dir*rr,t1:e+dir*rr,t2:e+dir*2*rr,rvol:1.8,obvOk:true});process.exit(0)}
 if(process.argv.includes('--premarket')){const n=await scanPremarket();console.log('Premarket alerts sent:',n);process.exit(0)}
 if(!CFG.key){console.error('Set POLYGON_KEY');process.exit(1)}
+if(process.argv.includes('--lotto')){const n=await scanLotto();console.log('Lotto alerts sent:',n);await checkLotto();saveSt();process.exit(0)}
 if(process.argv.includes('--movers')){const n=await scanMovers();console.log('Mover alerts sent:',n);process.exit(0)}
 if(process.argv.includes('--uoa')){const n=await scanUOA();console.log('UOA alerts sent:',n);process.exit(0)}
 function gitSave(){try{execSync('git add signal-bot-state.json && (git diff --cached --quiet || git commit -qm "bot state") && git pull -q --rebase && git push -q',{stdio:'ignore'})}catch(e){console.error('git save failed')}}
