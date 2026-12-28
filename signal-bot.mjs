@@ -1,5 +1,6 @@
 // Signal Desk bot: runs the same rules as the app and pushes BUY / SELL HALF / SELL alerts to your phone.
 // Node 18+, no dependencies. Run:  POLYGON_KEY=xxx NTFY_TOPIC=your-secret-topic node signal-bot.mjs
+// v3.2: $500 account setup. Lower-priced stocks, 1 contract, $250 most per trade, one automatic trade open at a time, $100 planned loss a day.
 // v3.1: no new trades before 10:00 ET (options data is 15 min late), and a signal without a contract no longer uses up a trade.
 // v3: optional automatic orders through TradersPost.
 // v2: contract on every BUY without bid/ask data, contract count, early warnings, trailing stop, missed-exit catch-up, market holidays.
@@ -12,7 +13,7 @@ const CFG = {
   key: env.POLYGON_KEY || '',
   rest: (env.REST_URL || 'https://api.polygon.io').replace(/\/$/, ''),
   topic: env.NTFY_TOPIC || '',
-  watch: (env.WATCHLIST || 'SPY,QQQ,AAPL,NVDA,TSLA,AMD,META,AMZN').split(',').map(s => s.trim().toUpperCase()).filter(Boolean),
+  watch: (env.WATCHLIST || 'INTC,UBER,BAC,PFE,SOFI,F,HOOD,WFC,DAL,GM').split(',').map(s => s.trim().toUpperCase()).filter(Boolean),
   tf: env.TF || '15m',          // 5m | 15m | 1h | 1D
   min: +(env.MIN_SCORE || 65),
   maxT: +(env.MAX_TRADES || 3),
@@ -42,15 +43,16 @@ const CFG = {
   lottoMin: +(env.LOTTO_MIN_PRICE || 0.10),
   lottoMax: +(env.LOTTO_MAX_PRICE || 0.80),
   // v2 options plan
-  risk: +(env.RISK_PER_TRADE || 250),        // most dollars to lose at the stop, used for the contract count
-  maxCost: +(env.MAX_COST || 1000),          // most dollars to pay for one trade
+  risk: +(env.RISK_PER_TRADE || 100),        // most dollars to lose at the stop, used for the contract count
+  maxCost: +(env.MAX_COST || 250) ,          // most dollars to pay for one trade
+  minOpt: +(env.OPT_MIN_PRICE || 0.5),       // skip options so cheap that spread and fees eat the trade
   dteMin: +(env.OPT_DTE_MIN || 0), dteMax: +(env.OPT_DTE_MAX || 0), // 0 = automatic: 7-30 days for 5m/15m charts, 28-60 for 1h/1D
   optOI: +(env.OPT_MIN_OI || 500), optVol: +(env.OPT_MIN_VOLUME || 50),
   // v3 automatic orders through TradersPost. Off unless the TRADERSPOST_WEBHOOK secret exists. Use a PAPER subscription first.
   tp: (env.TRADERSPOST_WEBHOOK || '').trim(),
   start: +(env.TRADE_START_MIN || 600),      // minutes after midnight ET, 600 = 10:00 AM ET = 7:00 AM PT
   autoQty: +(env.AUTO_MAX_CONTRACTS || 1),   // most contracts per order
-  autoDay: +(env.AUTO_DAILY_LOSS || 500),    // no new orders once today's planned losses would pass this
+  autoDay: +(env.AUTO_DAILY_LOSS || 100),    // no new orders once today's planned losses would pass this
   autoStop: +(env.AUTO_STOP_PCT || 35),      // stop order on the option itself, a backup to the stock-based exits
   early: env.EARLY_EXIT !== '0',             // 0 = send early warnings but never SELL ALL on them
 };
@@ -126,9 +128,9 @@ async function pickContract(tk,s){try{const swing=TF[CFG.tf].swing,now=Date.now(
   const flow={c:0,p:0,tot:0};for(const r of all){const vv=(r.day||{}).volume||0,ty=(r.details||{}).contract_type;if(ty==='call')flow.c+=vv;else if(ty==='put')flow.p+=vv;flow.tot+=vv}
   const mid0=(lo+hi)/2,rows=all.filter(r=>(r.details||{}).contract_type===(call?'call':'put')&&r.implied_volatility>0).map(r=>{const d=r.details,{mid,sp}=optPrice(r),T=Math.max(dteDays(d.expiration_date),.5)/365,dl=(r.greeks||{}).delta??bs(s.entry,d.strike_price,T,r.implied_volatility,call).d,vol=(r.day||{}).volume||0,oi=r.open_interest||0;
     return{d,dl,mid,sp,vol,oi,T,iv:r.implied_volatility,rank:Math.abs(Math.abs(dl)-.55)*8+(sp||0)*20+Math.abs(dteDays(d.expiration_date)-mid0)/(hi-lo+1)-Math.log10(oi+1)-Math.log10(vol+1)}})
-    .filter(x=>Math.abs(x.dl)>=.45&&Math.abs(x.dl)<=.7&&x.mid>0&&x.oi>=CFG.optOI&&x.vol>=CFG.optVol&&(x.sp==null||x.sp<=.1)).sort((a,b)=>a.rank-b.rank);
+    .filter(x=>Math.abs(x.dl)>=.45&&Math.abs(x.dl)<=.7&&x.mid>=CFG.minOpt&&x.mid*100<=CFG.maxCost&&x.oi>=CFG.optOI&&x.vol>=CFG.optVol&&(x.sp==null||x.sp<=.1)).sort((a,b)=>a.rank-b.rank);
   const b=rows[0];if(!b){const side=all.filter(r=>(r.details||{}).contract_type===(call?'call':'put'));
-    return{none:`${all.length} contracts loaded, ${side.length} ${call?'calls':'puts'}, ${side.filter(r=>r.implied_volatility>0).length} with IV, ${side.filter(r=>optPrice(r).mid>0).length} with a price, ${side.filter(r=>((r.day||{}).volume||0)>=CFG.optVol).length} with volume ${CFG.optVol}+, ${side.filter(r=>(r.open_interest||0)>=CFG.optOI).length} with open interest ${CFG.optOI}+`}}
+    return{none:`${all.length} contracts loaded, ${side.length} ${call?'calls':'puts'}, ${side.filter(r=>r.implied_volatility>0).length} with IV, ${side.filter(r=>optPrice(r).mid>0).length} with a price, ${side.filter(r=>optPrice(r).mid>=CFG.minOpt&&optPrice(r).mid*100<=CFG.maxCost).length} costing $${CFG.minOpt*100}-$${CFG.maxCost}, ${side.filter(r=>((r.day||{}).volume||0)>=CFG.optVol).length} with volume ${CFG.optVol}+, ${side.filter(r=>(r.open_interest||0)>=CFG.optOI).length} with open interest ${CFG.optOI}+`}}
   const K=b.d.strike_price,hold=(swing?3:.25)/365,base=Math.max(bs(s.entry,K,b.T,b.iv,call).p,.01),v=x=>b.mid*bs(x,K,b.T-hold,b.iv,call).p/base;
   const o={label:`${fmtExp(b.d.expiration_date)} $${K} ${call?'Call':'Put'}`,sym:b.d.ticker,K,dte:dteDays(b.d.expiration_date),iv:b.iv,exp:b.d.expiration_date,mid:b.mid,sp:b.sp,v1:v(s.t1),v2:v(s.t2),vs:v(s.stop),delta:b.dl,oi:b.oi,vol:b.vol,flow};
   const fee=b.mid*(b.sp??.05),loss=100*Math.max(b.mid-o.vs+fee,b.mid*.25);// spread included, and never assume a loss under 25%
@@ -172,6 +174,7 @@ async function autoBuy(p,o,rec){if(!CFG.tp)return'';if(!TP_OK)return'AUTO: no or
   if(fs.existsSync('STOP'))return'AUTO: no order. A file named STOP is in your repo.';
   const sym=o&&occ(o.sym);if(!sym)return'AUTO: no order. No contract passed the checks.';if(o.qty<1)return'AUTO: no order. One contract is over your limits.';
   if(!(o.rr>=1))return'AUTO: no order. Reward is smaller than risk after the spread.';if(/has been losing/.test(rec))return'AUTO: no order. This setup has been losing on this ticker.';
+  if(activePlans().some(q=>q!==p&&q.auto))return'AUTO: no order. Another automatic trade is still open.';
   if(etMin(Date.now())>=CLOSE-45)return'AUTO: no order. Too close to the market close.';
   const n=Math.min(o.qty,Math.max(1,Math.floor(CFG.autoQty))),lim=Math.floor(o.mid*1.03*100)/100,risk=Math.round(n*lim*CFG.autoStop),left=CFG.autoDay-autoUsed();
   if(risk>left)return`AUTO: no order. It could lose $${risk} and only $${Math.max(0,Math.round(left))} of today's $${CFG.autoDay} loss limit is left.`;
@@ -199,7 +202,8 @@ async function push(title,msg,up){const line=`[${new Date().toLocaleTimeString('
       if(r.ok)return;const ra=+(r.headers.get('retry-after')||0);console.error(`push ${title}: ntfy ${r.status}, retry ${tries+1}`);if(r.status!==429&&r.status<500)return;await sleep(Math.max(ra*1000,15000*(tries+1)))}
     catch(e){console.error('push failed',e.message);await sleep(10000)}}
   console.error('push gave up:',title)}
-const gate=()=>{const L=plans(),losses=L.filter(p=>p.r!=null&&p.r<0).length;return{L,losses,locked:L.length>=CFG.maxT||losses>=CFG.maxL}};
+const gate=()=>{const L=plans(),C=TP_OK?L.filter(p=>p.auto):L,losses=C.filter(p=>p.r!=null&&p.r<0).length;// with automatic orders on, only trades that were really sent use up the daily limit
+  return{L,losses,locked:C.length>=CFG.maxT||losses>=CFG.maxL||L.length>=10}};
 async function exitPlan(p,px,why,r){const part=p.st==='t1'?'the rest':'the full position';p.st='closed';p.exit=px;p.why=why;
   if(r!=null)p.r=r;else{const m=(px-p.entry)*p.dir/Math.abs(p.entry-(p.stop0??p.stop));p.r=Math.round((p.half?.5+m/2:m)*100)/100}
   saveSt();const au=await autoSell(p);await push(`SELL ALL ${p.tk} ${p.dir>0?'CALL':'PUT'}`,`Sell ${part}${p.opt?' of your '+p.opt.label:''} now. ${p.tk} is near ${f2(px)}\nWhy: ${why}\nTrade result: ${p.r>0?'+':''}${p.r}R${au}`,false)}
