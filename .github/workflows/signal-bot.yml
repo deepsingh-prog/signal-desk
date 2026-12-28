@@ -25,7 +25,7 @@ jobs:
         with:
           node-version: 20
       - name: Run bot
-        run:         run: node signal-bot.mjs ${{ inputs.ping && '--ping' || ((github.event_name == 'schedule' || inputs.allday) && '--loop' || '--once') }}
+        run: node signal-bot.mjs ${{ inputs.ping && '--ping' || ((github.event_name == 'schedule' || inputs.allday) && '--loop' || '--once') }}
         env:
           POLYGON_KEY: ${{ secrets.POLYGON_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
