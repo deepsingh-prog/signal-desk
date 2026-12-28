@@ -1,5 +1,6 @@
 // Signal Desk bot: runs the same rules as the app and pushes BUY / SELL HALF / SELL alerts to your phone.
 // Node 18+, no dependencies. Run:  POLYGON_KEY=xxx NTFY_TOPIC=your-secret-topic node signal-bot.mjs
+// v3: optional automatic orders through TradersPost.
 // v2: contract on every BUY without bid/ask data, contract count, early warnings, trailing stop, missed-exit catch-up, market holidays.
 // Phone: install the free "ntfy" app and subscribe to the same topic name.
 import fs from 'node:fs';
@@ -44,6 +45,11 @@ const CFG = {
   maxCost: +(env.MAX_COST || 1000),          // most dollars to pay for one trade
   dteMin: +(env.OPT_DTE_MIN || 0), dteMax: +(env.OPT_DTE_MAX || 0), // 0 = automatic: 7-30 days for 5m/15m charts, 28-60 for 1h/1D
   optOI: +(env.OPT_MIN_OI || 500), optVol: +(env.OPT_MIN_VOLUME || 50),
+  // v3 automatic orders through TradersPost. Off unless the TRADERSPOST_WEBHOOK secret exists. Use a PAPER subscription first.
+  tp: (env.TRADERSPOST_WEBHOOK || '').trim(),
+  autoQty: +(env.AUTO_MAX_CONTRACTS || 1),   // most contracts per order
+  autoDay: +(env.AUTO_DAILY_LOSS || 500),    // no new orders once today's planned losses would pass this
+  autoStop: +(env.AUTO_STOP_PCT || 35),      // stop order on the option itself, a backup to the stock-based exits
   early: env.EARLY_EXIT !== '0',             // 0 = send early warnings but never SELL ALL on them
 };
 const S = { min: CFG.min };
@@ -150,6 +156,31 @@ function buyMsg(tk,s,o){const rp=100*Math.abs(s.entry-s.stop)/s.entry;
   const l=100*(o.vs/o.mid-1),g1=100*(o.v1/o.mid-1),g2=100*(o.v2/o.mid-1);
   return`${o.label} (expires in ${o.dte} days)\nBuy: ${o.qty?`${o.qty} contract${o.qty>1?'s':''}`:'SKIP, one contract is over your limits,'} at about $${o.mid.toFixed(2)}, never above $${(o.mid*1.03).toFixed(2)}\nCost: about $${Math.round(o.mid*100*(o.qty||1))} · plan to risk up to $${Math.round(o.lossEach*(o.qty||1))} (your limit is $${CFG.risk})\n${o.sp==null?'Price is the last trade, 15 min old. Check the live bid/ask and skip if it is over 10% wide.\n':''}Stop loss: ~$${o.vs.toFixed(2)} (${pctTxt(l)}) if ${tk} hits ${fp(s.stop)}\nSell half at: ~$${o.v1.toFixed(2)} (${pctTxt(g1)}) when ${tk} hits ${fp(s.t1)}\nSell the rest at: ~$${o.v2.toFixed(2)} (${pctTxt(g2)}) at ${tk} ${fp(s.t2)}\nReward/risk after the spread: ${o.rr.toFixed(1)} to 1${o.rr<1?'. Too small, skip it':''} · stock risk ${rp.toFixed(1)}%\n(${s.kind} setup, score ${s.score}, delta ${o.delta.toFixed(2)})\n${volCheck(s,o)}`}
 
+/* ---------- automatic orders (TradersPost) ---------- */
+const TP_OK=/^https:\/\/webhooks\.traderspost\.io\/trading\/webhook\/[\w-]+\/[\w-]+$/.test(CFG.tp);
+const occ=sym=>{const m=/^O:([A-Z]+)(\d{6})([CP])(\d{8})$/.exec(sym||'');return m?`${m[1]} ${m[2]}${m[3]}${+m[4]/1000}`:null};
+async function tpSend(body,tries=1){let msg='';for(let i=0;i<tries;i++){if(i)await sleep(3000*i);
+    try{const r=await fetch(CFG.tp,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(15000)});const j=await r.json().catch(()=>({}));
+      if(r.ok&&j.success)return{ok:true};msg=`${r.status} ${j.messageCode||j.message||''}`.trim();if(r.status<500&&r.status!==429)break}catch(e){msg=e.name==='TimeoutError'?'timed out':'no connection'}}// never print the webhook address
+  return{ok:false,msg}}
+const autoUsed=()=>plans().filter(p=>p.auto&&!(p.st==='closed'&&p.r>=0)).reduce((a,p)=>a+p.auto.risk,0);
+// Places one limit buy, or says why not. Entries are sent once and never retried, so a slow reply cannot buy twice.
+async function autoBuy(p,o,rec){if(!CFG.tp)return'';if(!TP_OK)return'AUTO: no order. The TRADERSPOST_WEBHOOK secret is not a TradersPost webhook link.';
+  if(fs.existsSync('STOP'))return'AUTO: no order. A file named STOP is in your repo.';
+  const sym=o&&occ(o.sym);if(!sym)return'AUTO: no order. No contract passed the checks.';if(o.qty<1)return'AUTO: no order. One contract is over your limits.';
+  if(!(o.rr>=1))return'AUTO: no order. Reward is smaller than risk after the spread.';if(/has been losing/.test(rec))return'AUTO: no order. This setup has been losing on this ticker.';
+  if(etMin(Date.now())>=CLOSE-45)return'AUTO: no order. Too close to the market close.';
+  const n=Math.min(o.qty,Math.max(1,Math.floor(CFG.autoQty))),lim=Math.floor(o.mid*1.03*100)/100,risk=Math.round(n*lim*CFG.autoStop),left=CFG.autoDay-autoUsed();
+  if(risk>left)return`AUTO: no order. It could lose $${risk} and only $${Math.max(0,Math.round(left))} of today's $${CFG.autoDay} loss limit is left.`;
+  const gain=Math.max(15,Math.round(100*(o.v2/o.mid-1)));p.auto={sym,n,lim,risk,at:Date.now()};saveSt();
+  const now=new Date(),res=CFG.dry?{ok:true}:await tpSend({ticker:sym,action:'buy',orderType:'limit',limitPrice:lim,quantity:n,quantityType:'fixed_quantity',timeInForce:'day',cancelAfter:180,time:now.toISOString(),expiresAt:new Date(+now+60000).toISOString(),stopLoss:{type:'stop',percent:CFG.autoStop},takeProfit:{percent:gain}});
+  if(!res.ok){if(/^4/.test(res.msg)){delete p.auto;saveSt()}return`AUTO: order problem (${res.msg}). Check TradersPost before doing anything by hand.`}
+  return`AUTO: sent buy ${n} ${sym}, limit $${lim.toFixed(2)}, cancels in 3 minutes if not filled. Backup stop -${CFG.autoStop}%, target +${gain}%. Planned risk $${risk}, $${Math.round(CFG.autoDay-autoUsed())} left today.`}
+// Exits are safe to repeat: closing something already closed does nothing.
+async function autoSell(p){if(!p.auto||p.auto.out)return'';if(!TP_OK){return'\nAUTO: could not send the exit because the webhook is missing. Close it by hand.'}
+  const res=CFG.dry?{ok:true}:await tpSend({ticker:p.auto.sym,action:'exit',orderType:'market',cancel:true,time:new Date().toISOString()},4);if(res.ok){p.auto.out=Date.now();saveSt();return`\nAUTO: sent exit for ${p.auto.sym}.`}
+  return`\nAUTO: EXIT NOT CONFIRMED (${res.msg}). Check TradersPost and your broker now. It may already be closed by the stop, or you may need to close it by hand.`}
+
 /* ---------- alerts + state ---------- */
 let st={seen:{},days:{},sent:{}};try{st={...st,...JSON.parse(fs.readFileSync(CFG.state,'utf8'))}}catch(e){}
 const saveSt=()=>{try{fs.writeFileSync(CFG.state,JSON.stringify(st))}catch(e){console.error('state save failed',e.message)}};
@@ -168,7 +199,7 @@ async function push(title,msg,up){const line=`[${new Date().toLocaleTimeString('
 const gate=()=>{const L=plans(),losses=L.filter(p=>p.r!=null&&p.r<0).length;return{L,losses,locked:L.length>=CFG.maxT||losses>=CFG.maxL}};
 async function exitPlan(p,px,why,r){const part=p.st==='t1'?'the rest':'the full position';p.st='closed';p.exit=px;p.why=why;
   if(r!=null)p.r=r;else{const m=(px-p.entry)*p.dir/Math.abs(p.entry-(p.stop0??p.stop));p.r=Math.round((p.half?.5+m/2:m)*100)/100}
-  saveSt();await push(`SELL ALL ${p.tk} ${p.dir>0?'CALL':'PUT'}`,`Sell ${part}${p.opt?' of your '+p.opt.label:''} now. ${p.tk} is near ${f2(px)}\nWhy: ${why}\nTrade result: ${p.r>0?'+':''}${p.r}R`,false)}
+  saveSt();const au=await autoSell(p);await push(`SELL ALL ${p.tk} ${p.dir>0?'CALL':'PUT'}`,`Sell ${part}${p.opt?' of your '+p.opt.label:''} now. ${p.tk} is near ${f2(px)}\nWhy: ${why}\nTrade result: ${p.r>0?'+':''}${p.r}R${au}`,false)}
 /* ---------- early warnings on the stock's own chart ---------- */
 const WARN=[['on the wrong side of VWAP',30],['9 EMA crossed 21 EMA against you',25],['heavy bar against you (2x volume)',25],['last 6 bars weaker than the 6 before',10],['no new best price in 12 bars',10]];
 function warnAt(B,i,p,X){const D=p.dir,b=B[i],n=B.findIndex(x=>x.t>p.t);if(n<0||i<n+1)return{score:0,why:[]};// needs two bars after entry
@@ -190,7 +221,7 @@ async function checkPlans(tk,B){const b=B.at(-1);if(!b)return;const swing=TF[CFG
       const again=x.t===p.cur;p.cur=x.t;// resume where we left off; the forming bar is re-read each minute
       const sl=p.beAt!=null&&x.t<=p.beAt?p.stop0:p.stop;// a stop moved to breakeven only counts on later bars
       if(p.st==='open'){if(L?x.l<=sl:x.h>=sl){await exitPlan(p,sl,sl===p.entry?'Breakeven stop hit':'Stop hit');break}
-        if(L?x.h>=p.t1:x.l<=p.t1){p.st='t1';p.half=true;p.t1At=x.t;p.best=p.t1;p.trail=p.entry;saveSt();if(!old)await push(`SELL HALF ${p.tk} ${p.dir>0?'CALL':'PUT'}`,`Sell half${p.opt?` of your ${p.opt.label} (about ${$$(p.opt.v1)})`:''} now.\n${p.tk} hit target 1 (${f2(p.t1)}).\nMove your stop to: ${p.tk} ${f2(p.entry)} (breakeven). It now follows the price.\nSell the rest at: ${p.tk} ${f2(p.t2)}${p.opt?` (~${$$(p.opt.v2)})`:''}`,true)}}
+        if(L?x.h>=p.t1:x.l<=p.t1){p.st='t1';p.half=true;p.t1At=x.t;p.best=p.t1;p.trail=p.entry;saveSt();if(!old)await push(`SELL HALF ${p.tk} ${p.dir>0?'CALL':'PUT'}`,`Sell half${p.opt?` of your ${p.opt.label} (about ${$$(p.opt.v1)})`:''} now.\n${p.tk} hit target 1 (${f2(p.t1)}).\nMove your stop to: ${p.tk} ${f2(p.entry)} (breakeven). It now follows the price.\nSell the rest at: ${p.tk} ${f2(p.t2)}${p.opt?` (~${$$(p.opt.v2)})`:''}${p.auto?'\nAUTO: nothing sold. Automatic trades exit all at once.':''}`,true)}}
       if(p.st==='t1'){if(L?x.h>=p.t2:x.l<=p.t2){await exitPlan(p,p.t2,'T2 hit',1.5);break}
         const tr=p.trail??p.entry;if(x.t>p.t1At&&(L?x.l<=tr:x.h>=tr)){await exitPlan(p,tr,tr===p.entry?'Breakeven stop hit':'Trailing stop hit');break}
         p.pend=again&&p.pend!=null?(L?Math.max(p.pend,x.h):Math.min(p.pend,x.l)):(L?x.h:x.l);
@@ -222,9 +253,9 @@ async function onSignal(tk,s){const id=`${tk}|${CFG.tf}|${s.t}|${s.dir}`;if(st.s
   const cr=await chartReview(tk,s.dir);
   if(cr&&cr.against===2&&env.CHART_FILTER!=='0'){console.log('skip',nm,'against daily+1h trend');saveSt();return}// wrong direction: skip
   const o=await pickContract(tk,s);
-  g.L.push({tk,dir:s.dir,kind:s.kind,score:s.score,entry:s.entry,stop:s.stop,stop0:s.stop,t1:s.t1,t2:s.t2,t:s.t,st:'open',r:null,opt:o});saveSt();
-  const ctx=await context(tk,o&&o.exp),rec=await pastLine(tk,s);
-  await push(`BUY ${nm}`,[buyMsg(tk,s,o),rec,chartLines(cr,s.dir),ctx].filter(Boolean).join('\n'),true)}
+  const pl={tk,dir:s.dir,kind:s.kind,score:s.score,entry:s.entry,stop:s.stop,stop0:s.stop,t1:s.t1,t2:s.t2,t:s.t,st:'open',r:null,opt:o};g.L.push(pl);saveSt();
+  const ctx=await context(tk,o&&o.exp),rec=await pastLine(tk,s),au=await autoBuy(pl,o,rec);
+  await push(`BUY ${nm}`,[buyMsg(tk,s,o),au,rec,chartLines(cr,s.dir),ctx].filter(Boolean).join('\n'),true)}
 
 /* ---------- chart review, news, earnings ---------- */
 const agoTxt=t=>{const m=(Date.now()-t)/60000;return m<60?Math.max(1,Math.round(m))+'m ago':m<1440?Math.round(m/60)+'h ago':Math.round(m/1440)+'d ago'};
@@ -470,8 +501,12 @@ if(process.argv.includes('--ping')){const L=['Signal bot is connected.'];
   if(CFG.alpKey){try{const m=await alp('/v1beta1/screener/stocks/movers',{top:3});L.push('Movers (Alpaca): OK, top gainer now '+((m.gainers||[])[0]?m.gainers[0].symbol+' '+m.gainers[0].percent_change.toFixed(1)+'%':'none'))}catch(e){L.push('Movers (Alpaca): ERROR '+e.message.slice(0,60))}
     try{const a=await alpTrade('/v2/assets',{status:'active',asset_class:'us_equity'});L.push('Pre-market scan (Alpaca): OK, '+a.length+' stocks')}catch(e){L.push('Pre-market scan (Alpaca): ERROR '+e.message.slice(0,60))}}
   else L.push('Alpaca keys: MISSING (no PUMPING/DUMPING/PREMARKET alerts)');
+  if(!CFG.tp)L.push('Auto orders (TradersPost): OFF, no webhook secret');else if(!TP_OK)L.push('Auto orders (TradersPost): ERROR, the secret is not a TradersPost webhook link');
+  else{let sym='SPY';try{const j=await api('/v3/snapshot/options/SPY',{limit:1,contract_type:'call','expiration_date.gte':ymd(new Date(Date.now()+7*864e5))});sym=occ(j.results[0].details.ticker)||sym}catch(e){}
+    const t=await tpSend({ticker:sym,action:'buy',orderType:'limit',limitPrice:.01,quantity:1,test:true});L.push(t.ok?`Auto orders (TradersPost): OK, test signal accepted, no order placed`:`Auto orders (TradersPost): ERROR ${t.msg}`);L.push(`Auto limits: ${CFG.autoQty} contract, $${CFG.autoDay} a day`)}
   await push('TEST ALERT',L.join('\n'),true);process.exit(0)}
-if(process.argv.includes('--test-buy')){const tk=process.argv[process.argv.indexOf('--test-buy')+1]||'SPY';const B=await bars(tk);const r=analyze(B,TF[CFG.tf].swing);const n=B.length-1,A=r.sigs.at(-1);
+if(process.argv.includes('--test-buy')){CFG.tp='';// never sends an order
+  const tk=process.argv[process.argv.indexOf('--test-buy')+1]||'SPY';const B=await bars(tk);const r=analyze(B,TF[CFG.tf].swing);const n=B.length-1,A=r.sigs.at(-1);
   const dir=A?A.dir:1,e=B[n].c,rr=1.5*(A?Math.abs(A.entry-A.stop)/1.5:e*.01);await onSignal(tk,{i:n,t:Date.now(),dir,kind:'Test',score:80,entry:e,stop:e-dir*rr,t1:e+dir*rr,t2:e+dir*2*rr,rvol:1.8,obvOk:true});process.exit(0)}
 if(process.argv.includes('--premarket')){const n=await scanPremarket();console.log('Premarket alerts sent:',n);process.exit(0)}
 if(!CFG.key){console.error('Set POLYGON_KEY');process.exit(1)}
