@@ -1,5 +1,6 @@
 // Signal Desk bot: runs the same rules as the app and pushes BUY / SELL HALF / SELL alerts to your phone.
 // Node 18+, no dependencies. Run:  POLYGON_KEY=xxx NTFY_TOPIC=your-secret-topic node signal-bot.mjs
+// v3.1: no new trades before 10:00 ET (options data is 15 min late), and a signal without a contract no longer uses up a trade.
 // v3: optional automatic orders through TradersPost.
 // v2: contract on every BUY without bid/ask data, contract count, early warnings, trailing stop, missed-exit catch-up, market holidays.
 // Phone: install the free "ntfy" app and subscribe to the same topic name.
@@ -47,6 +48,7 @@ const CFG = {
   optOI: +(env.OPT_MIN_OI || 500), optVol: +(env.OPT_MIN_VOLUME || 50),
   // v3 automatic orders through TradersPost. Off unless the TRADERSPOST_WEBHOOK secret exists. Use a PAPER subscription first.
   tp: (env.TRADERSPOST_WEBHOOK || '').trim(),
+  start: +(env.TRADE_START_MIN || 600),      // minutes after midnight ET, 600 = 10:00 AM ET = 7:00 AM PT
   autoQty: +(env.AUTO_MAX_CONTRACTS || 1),   // most contracts per order
   autoDay: +(env.AUTO_DAILY_LOSS || 500),    // no new orders once today's planned losses would pass this
   autoStop: +(env.AUTO_STOP_PCT || 35),      // stop order on the option itself, a backup to the stock-based exits
@@ -125,11 +127,12 @@ async function pickContract(tk,s){try{const swing=TF[CFG.tf].swing,now=Date.now(
   const mid0=(lo+hi)/2,rows=all.filter(r=>(r.details||{}).contract_type===(call?'call':'put')&&r.implied_volatility>0).map(r=>{const d=r.details,{mid,sp}=optPrice(r),T=Math.max(dteDays(d.expiration_date),.5)/365,dl=(r.greeks||{}).delta??bs(s.entry,d.strike_price,T,r.implied_volatility,call).d,vol=(r.day||{}).volume||0,oi=r.open_interest||0;
     return{d,dl,mid,sp,vol,oi,T,iv:r.implied_volatility,rank:Math.abs(Math.abs(dl)-.55)*8+(sp||0)*20+Math.abs(dteDays(d.expiration_date)-mid0)/(hi-lo+1)-Math.log10(oi+1)-Math.log10(vol+1)}})
     .filter(x=>Math.abs(x.dl)>=.45&&Math.abs(x.dl)<=.7&&x.mid>0&&x.oi>=CFG.optOI&&x.vol>=CFG.optVol&&(x.sp==null||x.sp<=.1)).sort((a,b)=>a.rank-b.rank);
-  const b=rows[0];if(!b)return null;
+  const b=rows[0];if(!b){const side=all.filter(r=>(r.details||{}).contract_type===(call?'call':'put'));
+    return{none:`${all.length} contracts loaded, ${side.length} ${call?'calls':'puts'}, ${side.filter(r=>r.implied_volatility>0).length} with IV, ${side.filter(r=>optPrice(r).mid>0).length} with a price, ${side.filter(r=>((r.day||{}).volume||0)>=CFG.optVol).length} with volume ${CFG.optVol}+, ${side.filter(r=>(r.open_interest||0)>=CFG.optOI).length} with open interest ${CFG.optOI}+`}}
   const K=b.d.strike_price,hold=(swing?3:.25)/365,base=Math.max(bs(s.entry,K,b.T,b.iv,call).p,.01),v=x=>b.mid*bs(x,K,b.T-hold,b.iv,call).p/base;
   const o={label:`${fmtExp(b.d.expiration_date)} $${K} ${call?'Call':'Put'}`,sym:b.d.ticker,K,dte:dteDays(b.d.expiration_date),iv:b.iv,exp:b.d.expiration_date,mid:b.mid,sp:b.sp,v1:v(s.t1),v2:v(s.t2),vs:v(s.stop),delta:b.dl,oi:b.oi,vol:b.vol,flow};
   const fee=b.mid*(b.sp??.05),loss=100*Math.max(b.mid-o.vs+fee,b.mid*.25);// spread included, and never assume a loss under 25%
-  o.lossEach=loss;o.qty=Math.min(Math.floor(CFG.risk/loss),Math.floor(CFG.maxCost/(b.mid*100)));o.rr=(o.v2-b.mid-fee)/(b.mid-o.vs+fee);return o}catch(e){console.error('contract',tk,e.message);return null}}
+  o.lossEach=loss;o.qty=Math.min(Math.floor(CFG.risk/loss),Math.floor(CFG.maxCost/(b.mid*100)));o.rr=(o.v2-b.mid-fee)/(b.mid-o.vs+fee);return o}catch(e){console.error('contract',tk,e.message);return{none:'options data error: '+e.message.replace(/apiKey=[^&\s]+/g,'').slice(0,90)}}}
 function volCheck(s,o){let pts=0;const parts=[`${tkName(s)}volume ${s.rvol.toFixed(1)}x avg`];if(s.rvol>=1.5)pts++;
   parts.push(`OBV ${s.obvOk?'confirms':'disagrees'}`);if(s.obvOk)pts++;
   if(o&&o.flow&&o.flow.tot>0){const pct=Math.round(100*(s.dir>0?o.flow.c:o.flow.p)/o.flow.tot);parts.push(`${s.dir>0?'calls':'puts'} ${pct}% of options volume`);if(pct>=55)pts++;
@@ -245,14 +248,16 @@ async function pastLine(tk,s){try{const c=TF[CFG.tf];let B=CFG.alpKey?await alpB
     if(out==null){const m=(F.at(-1).c-g.entry)*g.dir/R;out=half?.5+m/2:m}res.push(out)}
   if(!res.length)return'Track record: no earlier signal like this one';const a=res.reduce((x,y)=>x+y,0)/res.length,w=Math.round(100*res.filter(x=>x>0).length/res.length);
   return`Track record: last ${res.length} ${s.kind} ${s.dir>0?'calls':'puts'} on ${tk} averaged ${a>=0?'+':''}${a.toFixed(2)}R, ${w}% winners${res.length<20?' (small sample)':''}${a<0?'\nThis setup has been losing here. Skip it or use half size.':''}`}catch(e){console.error('track record',tk,e.message);return''}}
-async function onSignal(tk,s){const id=`${tk}|${CFG.tf}|${s.t}|${s.dir}`;if(st.seen[id])return;st.seen[id]=1;
+async function onSignal(tk,s,test){if(!test&&etMin(Date.now())<CFG.start)return;const id=`${tk}|${CFG.tf}|${s.t}|${s.dir}`;if(st.seen[id])return;st.seen[id]=1;
   const g=gate(),open=activePlans().find(p=>p.tk===tk);
   if(open){if(open.dir===s.dir){saveSt();return}await exitPlan(open,s.entry,'Opposite signal fired')}
   const nm=`${tk} ${s.dir>0?'CALL':'PUT'}`;
   if(gate().locked){saveSt();return push('NO TRADE',`Skip ${nm}.\nYou already hit today's limit.\nNo more trades today.`,false)}
   const cr=await chartReview(tk,s.dir);
   if(cr&&cr.against===2&&env.CHART_FILTER!=='0'){console.log('skip',nm,'against daily+1h trend');saveSt();return}// wrong direction: skip
-  const o=await pickContract(tk,s);
+  let o=await pickContract(tk,s);
+  if(o&&o.none){const why=o.none;console.log('no contract',nm,why);o=null;// an options trade needs a contract, so this one does not count toward the daily limit
+    if(!test){saveSt();const k='noc'+today();if(!st.sent[k]){st.sent[k]=1;saveSt();await push('NO CONTRACT',`Skipped ${nm}. No option passed the checks.\n${why}\nOnly the first skip each day is sent.`,false)}return}}
   const pl={tk,dir:s.dir,kind:s.kind,score:s.score,entry:s.entry,stop:s.stop,stop0:s.stop,t1:s.t1,t2:s.t2,t:s.t,st:'open',r:null,opt:o};g.L.push(pl);saveSt();
   const ctx=await context(tk,o&&o.exp),rec=await pastLine(tk,s),au=await autoBuy(pl,o,rec);
   await push(`BUY ${nm}`,[buyMsg(tk,s,o),au,rec,chartLines(cr,s.dir),ctx].filter(Boolean).join('\n'),true)}
@@ -465,7 +470,7 @@ async function tick(){const {hm,weekday}=etParts();if(!weekday||!await marketOpe
   if(hm>='09:00'&&hm<'09:30'&&!st.sent['pre'+d]){st.sent['pre'+d]=1;saveSt();
     const lines=[];for(const tk of CFG.watch){try{const B=closedOnly(await bars(tk));cache.set(tk,B);const r=analyze(B,TF[CFG.tf].swing);lines.push(`${tk} ${r.now.long>=r.now.short?'bull':'bear'} ${Math.max(r.now.long,r.now.short)}`)}catch(e){lines.push(`${tk} error`)}await sleep(300)}
     const em=await loadEarnings().catch(()=>({})),up=CFG.watch.filter(t=>em[t]).map(t=>`${t} ${fmtExp(em[t][0])} (${em[t][1]})`);
-    await push('GOOD MORNING',`Bot is on. Watching ${CFG.watch.length} tickers on ${CFG.tf} charts.\nToday's rules: max ${CFG.maxT} trades, stop after ${CFG.maxL} losses.\nBias: ${lines.join(', ')}${up.length?`\nEarnings coming up: ${up.join(', ')}`:''}\nNo alert = no trade.`,true)}
+    await push('GOOD MORNING',`Bot is on. Watching ${CFG.watch.length} tickers on ${CFG.tf} charts.\nNew trades start at 7:00 AM PT.\nToday's rules: max ${CFG.maxT} trades, stop after ${CFG.maxL} losses.\nBias: ${lines.join(', ')}${up.length?`\nEarnings coming up: ${up.join(', ')}`:''}\nNo alert = no trade.`,true)}
   if(hm>='16:05'&&hm<'16:30'&&!st.sent['eod'+d]){st.sent['eod'+d]=1;saveSt();const L=plans(),tot=L.filter(p=>p.r!=null).reduce((a,p)=>a+p.r,0);
     const X=lotBook(),lpl=X.reduce((a,x)=>a+(x.mult!=null?x.cost*(x.mult-1):-x.cost),0),lline=X.length?`\nLotto: ${X.length} ticket${X.length>1?'s':''}, $${lotUsed()} used, estimated ${lpl>=0?'+':'-'}$${Math.abs(Math.round(lpl))}`:'';
     await push('MARKET CLOSED',(L.length?`Today: ${L.length} trades\n${L.map(p=>`${p.tk} ${p.r==null?'still open':(p.r>0?'+':'')+p.r+'R'}`).join('\n')}\nTotal: ${tot>=0?'+':''}${tot.toFixed(2)}R`:'No trades today. Waiting was the right call.')+lline,true)}
@@ -507,7 +512,7 @@ if(process.argv.includes('--ping')){const L=['Signal bot is connected.'];
   await push('TEST ALERT',L.join('\n'),true);process.exit(0)}
 if(process.argv.includes('--test-buy')){CFG.tp='';// never sends an order
   const tk=process.argv[process.argv.indexOf('--test-buy')+1]||'SPY';const B=await bars(tk);const r=analyze(B,TF[CFG.tf].swing);const n=B.length-1,A=r.sigs.at(-1);
-  const dir=A?A.dir:1,e=B[n].c,rr=1.5*(A?Math.abs(A.entry-A.stop)/1.5:e*.01);await onSignal(tk,{i:n,t:Date.now(),dir,kind:'Test',score:80,entry:e,stop:e-dir*rr,t1:e+dir*rr,t2:e+dir*2*rr,rvol:1.8,obvOk:true});process.exit(0)}
+  const dir=A?A.dir:1,e=B[n].c,rr=1.5*(A?Math.abs(A.entry-A.stop)/1.5:e*.01);await onSignal(tk,{i:n,t:Date.now(),dir,kind:'Test',score:80,entry:e,stop:e-dir*rr,t1:e+dir*rr,t2:e+dir*2*rr,rvol:1.8,obvOk:true},true);process.exit(0)}
 if(process.argv.includes('--premarket')){const n=await scanPremarket();console.log('Premarket alerts sent:',n);process.exit(0)}
 if(!CFG.key){console.error('Set POLYGON_KEY');process.exit(1)}
 if(process.argv.includes('--lotto')){const n=await scanLotto();console.log('Lotto alerts sent:',n);await checkLotto();saveSt();process.exit(0)}
