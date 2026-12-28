@@ -1,5 +1,7 @@
 // Signal Desk bot: runs the same rules as the app and pushes BUY / SELL HALF / SELL alerts to your phone.
 // Node 18+, no dependencies. Run:  POLYGON_KEY=xxx NTFY_TOPIC=your-secret-topic node signal-bot.mjs
+// v3.5: ready for live options data. Uses the live bid/ask when the plan sends it, and the test push says LIVE or DELAYED.
+// v3.3: option prices are moved from 15 minutes ago to now, using the live stock price.
 // v3.2: $500 account setup. Lower-priced stocks, 1 contract, $250 most per trade, one automatic trade open at a time, $100 planned loss a day.
 // v3.1: no new trades before 10:00 ET (options data is 15 min late), and a signal without a contract no longer uses up a trade.
 // v3: optional automatic orders through TradersPost.
@@ -108,7 +110,7 @@ function analyze(B,swing){
 /* ---------- data ---------- */
 const ymd=d=>d.toLocaleDateString('en-CA',{timeZone:'America/New_York'});
 async function api(path,q={},tries=3){const u=new URL(CFG.rest+path);Object.entries({...q,apiKey:CFG.key}).forEach(([k,v])=>u.searchParams.set(k,v));const r=await fetch(u);if(r.status===429&&tries>0){await sleep(13000);return api(path,q,tries-1)}if(!r.ok)throw new Error(`${r.status} ${(await r.text()).slice(0,140)}`);return r.json()}
-const ALP_TF={'5m':'5Min','15m':'15Min','1h':'1Hour','1D':'1Day'};
+const ALP_TF={'1m':'1Min','5m':'5Min','15m':'15Min','1h':'1Hour','1D':'1Day'};
 async function alpBars(tk,tfKey,days){const start=new Date(Date.now()-days*864e5).toISOString();let out=[],token=null,pages=0;
   do{const q={symbols:tk,timeframe:ALP_TF[tfKey],start,limit:10000,adjustment:'split',feed:'iex'};if(token)q.page_token=token;
     const j=await alp('/v2/stocks/bars',q);for(const b of ((j.bars||{})[tk]||[]))out.push({t:new Date(b.t).getTime(),o:b.o,h:b.h,l:b.l,c:b.c,v:b.v});token=j.next_page_token}while(token&&++pages<10);
@@ -119,20 +121,25 @@ async function polyBars(tk){const c=TF[CFG.tf],to=new Date(),fr=new Date(Date.no
   const j=await api(`/v2/aggs/ticker/${encodeURIComponent(tk)}/range/${c.mult}/${c.span}/${ymd(fr)}/${ymd(to)}`,{adjusted:'true',sort:'asc',limit:50000});
   return(j.results||[]).map(r=>({t:r.t,o:r.o,h:r.h,l:r.l,c:r.c,v:r.v}))}
 const closedOnly=B=>{const now=Date.now();if(CFG.tf==='1D')return B.filter(b=>nyDay(b.t)!==nyDay(now));const step=TF[CFG.tf].min*60000;return B.filter(b=>b.t+step<=now)};
-const optPrice=r=>{const q=r.last_quote||{},lt=r.last_trade||{},day=r.day||{};if(q.bid>0&&q.ask>0)return{mid:(q.bid+q.ask)/2,sp:(q.ask-q.bid)/((q.bid+q.ask)/2)};
+const optPrice=r=>{seeLive(r);const q=r.last_quote||{},lt=r.last_trade||{},day=r.day||{};if(q.bid>0&&q.ask>0)return{mid:(q.bid+q.ask)/2,sp:(q.ask-q.bid)/((q.bid+q.ask)/2)};
   return{mid:day.volume>0?(lt.price||day.close||0):0,sp:null}};// plans without quotes still return the last trade
 const dteDays=e=>Math.round((new Date(e+'T12:00:00Z')-new Date(ymd(new Date())+'T12:00:00Z'))/864e5);
 async function pickContract(tk,s){try{const swing=TF[CFG.tf].swing,now=Date.now(),lo=CFG.dteMin||(swing?28:7),hi=CFG.dteMax||(swing?60:30),call=s.dir>0;
   let j=await api(`/v3/snapshot/options/${encodeURIComponent(tk)}`,{'expiration_date.gte':ymd(new Date(now+lo*864e5)),'expiration_date.lte':ymd(new Date(now+hi*864e5)),'strike_price.gte':(s.entry*.92).toFixed(2),'strike_price.lte':(s.entry*1.08).toFixed(2),limit:250});
   const all=[...(j.results||[])];let pages=0;while(j.next_url&&++pages<12){j=await getUrl(j.next_url);all.push(...(j.results||[]))}
   const flow={c:0,p:0,tot:0};for(const r of all){const vv=(r.day||{}).volume||0,ty=(r.details||{}).contract_type;if(ty==='call')flow.c+=vv;else if(ty==='put')flow.p+=vv;flow.tot+=vv}
-  const mid0=(lo+hi)/2,rows=all.filter(r=>(r.details||{}).contract_type===(call?'call':'put')&&r.implied_volatility>0).map(r=>{const d=r.details,{mid,sp}=optPrice(r),T=Math.max(dteDays(d.expiration_date),.5)/365,dl=(r.greeks||{}).delta??bs(s.entry,d.strike_price,T,r.implied_volatility,call).d,vol=(r.day||{}).volume||0,oi=r.open_interest||0;
-    return{d,dl,mid,sp,vol,oi,T,iv:r.implied_volatility,rank:Math.abs(Math.abs(dl)-.55)*8+(sp||0)*20+Math.abs(dteDays(d.expiration_date)-mid0)/(hi-lo+1)-Math.log10(oi+1)-Math.log10(vol+1)}})
+  // The last option trade is about 15 minutes old. Move it to now by the stock's move since that trade.
+  let M=[];if(CFG.alpKey)try{M=await alpBars(tk,'1m',1)}catch(e){console.error('live price',tk,e.message)}
+  const fresh=M.length>1&&Date.now()-M.at(-1).t<6*60000,sNow=fresh?M.at(-1).c:s.entry;
+  const toNow=(r,mid,sp)=>{if(sp!=null||!fresh||!(mid>0))return mid;const d=r.details,ts=(r.last_trade||{}).sip_timestamp/1e6||Date.now()-15*60000,x=M.filter(b=>b.t<=ts).at(-1);if(!x)return mid;
+    const T=Math.max(dteDays(d.expiration_date),.5)/365,f=S=>bs(S,d.strike_price,T,r.implied_volatility,call).p;return Math.max(.01,Math.round(100*(mid+f(sNow)-f(x.c)))/100)};
+  const mid0=(lo+hi)/2,rows=all.filter(r=>(r.details||{}).contract_type===(call?'call':'put')&&r.implied_volatility>0).map(r=>{const d=r.details,{mid:last,sp}=optPrice(r),mid=toNow(r,last,sp),T=Math.max(dteDays(d.expiration_date),.5)/365,dl=(r.greeks||{}).delta??bs(s.entry,d.strike_price,T,r.implied_volatility,call).d,vol=(r.day||{}).volume||0,oi=r.open_interest||0;
+    return{d,dl,mid,last,sp,vol,oi,T,iv:r.implied_volatility,rank:Math.abs(Math.abs(dl)-.55)*8+(sp||0)*20+Math.abs(dteDays(d.expiration_date)-mid0)/(hi-lo+1)-Math.log10(oi+1)-Math.log10(vol+1)}})
     .filter(x=>Math.abs(x.dl)>=.45&&Math.abs(x.dl)<=.7&&x.mid>=CFG.minOpt&&x.mid*100<=CFG.maxCost&&x.oi>=CFG.optOI&&x.vol>=CFG.optVol&&(x.sp==null||x.sp<=.1)).sort((a,b)=>a.rank-b.rank);
   const b=rows[0];if(!b){const side=all.filter(r=>(r.details||{}).contract_type===(call?'call':'put'));
     return{none:`${all.length} contracts loaded, ${side.length} ${call?'calls':'puts'}, ${side.filter(r=>r.implied_volatility>0).length} with IV, ${side.filter(r=>optPrice(r).mid>0).length} with a price, ${side.filter(r=>optPrice(r).mid>=CFG.minOpt&&optPrice(r).mid*100<=CFG.maxCost).length} costing $${CFG.minOpt*100}-$${CFG.maxCost}, ${side.filter(r=>((r.day||{}).volume||0)>=CFG.optVol).length} with volume ${CFG.optVol}+, ${side.filter(r=>(r.open_interest||0)>=CFG.optOI).length} with open interest ${CFG.optOI}+`}}
-  const K=b.d.strike_price,hold=(swing?3:.25)/365,base=Math.max(bs(s.entry,K,b.T,b.iv,call).p,.01),v=x=>b.mid*bs(x,K,b.T-hold,b.iv,call).p/base;
-  const o={label:`${fmtExp(b.d.expiration_date)} $${K} ${call?'Call':'Put'}`,sym:b.d.ticker,K,dte:dteDays(b.d.expiration_date),iv:b.iv,exp:b.d.expiration_date,mid:b.mid,sp:b.sp,v1:v(s.t1),v2:v(s.t2),vs:v(s.stop),delta:b.dl,oi:b.oi,vol:b.vol,flow};
+  const K=b.d.strike_price,hold=(swing?3:.25)/365,base=Math.max(bs(sNow,K,b.T,b.iv,call).p,.01),v=x=>b.mid*bs(x,K,b.T-hold,b.iv,call).p/base;
+  const o={label:`${fmtExp(b.d.expiration_date)} $${K} ${call?'Call':'Put'}`,sym:b.d.ticker,K,dte:dteDays(b.d.expiration_date),iv:b.iv,exp:b.d.expiration_date,mid:b.mid,last:b.last,live:b.sp!=null||fresh,sNow,sp:b.sp,v1:v(s.t1),v2:v(s.t2),vs:v(s.stop),delta:b.dl,oi:b.oi,vol:b.vol,flow};
   const fee=b.mid*(b.sp??.05),loss=100*Math.max(b.mid-o.vs+fee,b.mid*.25);// spread included, and never assume a loss under 25%
   o.lossEach=loss;o.qty=Math.min(Math.floor(CFG.risk/loss),Math.floor(CFG.maxCost/(b.mid*100)));o.rr=(o.v2-b.mid-fee)/(b.mid-o.vs+fee);return o}catch(e){console.error('contract',tk,e.message);return{none:'options data error: '+e.message.replace(/apiKey=[^&\s]+/g,'').slice(0,90)}}}
 function volCheck(s,o){let pts=0;const parts=[`${tkName(s)}volume ${s.rvol.toFixed(1)}x avg`];if(s.rvol>=1.5)pts++;
@@ -159,8 +166,10 @@ function planLines(tk,pl,dir,op,label){if(op&&op.loss<=-60)return`NO TRADE PLAN:
 function buyMsg(tk,s,o){const rp=100*Math.abs(s.entry-s.stop)/s.entry;
   if(!o)return`No option contract passed the checks. Stock levels only.\n${tk} is near $${fp(s.entry)}\nStop loss: $${fp(s.stop)} (-${rp.toFixed(1)}%)\nSell half at: $${fp(s.t1)} (+${rp.toFixed(1)}%)\nSell the rest at: $${fp(s.t2)} (+${(2*rp).toFixed(1)}%)\nReward/risk: 2 to 1\n(${s.kind} setup, score ${s.score})\n${volCheck(s,null)}`;
   const l=100*(o.vs/o.mid-1),g1=100*(o.v1/o.mid-1),g2=100*(o.v2/o.mid-1);
-  return`${o.label} (expires in ${o.dte} days)\nBuy: ${o.qty?`${o.qty} contract${o.qty>1?'s':''}`:'SKIP, one contract is over your limits,'} at about $${o.mid.toFixed(2)}, never above $${(o.mid*1.03).toFixed(2)}\nCost: about $${Math.round(o.mid*100*(o.qty||1))} · plan to risk up to $${Math.round(o.lossEach*(o.qty||1))} (your limit is $${CFG.risk})\n${o.sp==null?'Price is the last trade, 15 min old. Check the live bid/ask and skip if it is over 10% wide.\n':''}Stop loss: ~$${o.vs.toFixed(2)} (${pctTxt(l)}) if ${tk} hits ${fp(s.stop)}\nSell half at: ~$${o.v1.toFixed(2)} (${pctTxt(g1)}) when ${tk} hits ${fp(s.t1)}\nSell the rest at: ~$${o.v2.toFixed(2)} (${pctTxt(g2)}) at ${tk} ${fp(s.t2)}\nReward/risk after the spread: ${o.rr.toFixed(1)} to 1${o.rr<1?'. Too small, skip it':''} · stock risk ${rp.toFixed(1)}%\n(${s.kind} setup, score ${s.score}, delta ${o.delta.toFixed(2)})\n${volCheck(s,o)}`}
+  return`${o.label} (expires in ${o.dte} days)\nBuy: ${o.qty?`${o.qty} contract${o.qty>1?'s':''}`:'SKIP, one contract is over your limits,'} at about $${o.mid.toFixed(2)}, never above $${(o.mid*1.03).toFixed(2)}\nCost: about $${Math.round(o.mid*100*(o.qty||1))} · plan to risk up to $${Math.round(o.lossEach*(o.qty||1))} (your limit is $${CFG.risk})\n${o.sp!=null?'':o.live?`Price is an estimate for right now, with the stock at ${f2(o.sNow)}. Last trade was $${o.last.toFixed(2)} about 15 min ago. Check the live bid/ask and skip if it is over 10% wide.\n`:'Price is the last trade, 15 min old. Check the live bid/ask first.\n'}Stop loss: ~$${o.vs.toFixed(2)} (${pctTxt(l)}) if ${tk} hits ${fp(s.stop)}\nSell half at: ~$${o.v1.toFixed(2)} (${pctTxt(g1)}) when ${tk} hits ${fp(s.t1)}\nSell the rest at: ~$${o.v2.toFixed(2)} (${pctTxt(g2)}) at ${tk} ${fp(s.t2)}\nReward/risk after the spread: ${o.rr.toFixed(1)} to 1${o.rr<1?'. Too small, skip it':''} · stock risk ${rp.toFixed(1)}%\n(${s.kind} setup, score ${s.score}, delta ${o.delta.toFixed(2)})\n${volCheck(s,o)}`}
 
+let LIVE=false;// set when the options plan sends a bid/ask
+const seeLive=r=>{if(!LIVE&&r&&r.last_quote&&r.last_quote.ask>0&&!/DELAY/i.test(r.last_quote.timeframe||''))LIVE=true};
 /* ---------- automatic orders (TradersPost) ---------- */
 const TP_OK=/^https:\/\/webhooks\.traderspost\.io\/trading\/webhook\/[\w-]+\/[\w-]+$/.test(CFG.tp);
 const occ=sym=>{const m=/^O:([A-Z]+)(\d{6})([CP])(\d{8})$/.exec(sym||'');return m?`${m[1]} ${m[2]}${m[3]}${+m[4]/1000}`:null};
@@ -317,7 +326,7 @@ function uoaHits(tk,px,rows,now=Date.now()){const out=[],chainVol=rows.reduce((a
     out.push({tk,sym:d.ticker,call,K:d.strike_price,exp:d.expiration_date,dte,vol,oi,ratio:vol/oi,prem,px1,mid:bid>0&&ask>0?(bid+ask)/2:(last||px1),iv:r.implied_volatility||0,delta:g.delta,side,read,upx:px,share:chainVol?vol/chainVol:0})}
   return out.sort((a,b)=>b.prem-a.prem)}
 function uoaMsg(h){const mny=h.upx?((h.call?h.K/h.upx-1:1-h.K/h.upx)*100):null;
-  return`${fmtExp(h.exp)} $${h.K} ${h.call?'Call':'Put'} (${h.dte===0?'expires today':`expires in ${h.dte}d`})\nVolume ${h.vol.toLocaleString()} vs OI ${h.oi.toLocaleString()} (${h.ratio.toFixed(1)}x)\nVolume analysis: ${h.ratio>=5?'VERY HEAVY':h.ratio>=2?'HEAVY':'ABOVE NORMAL'}, ${h.ratio.toFixed(1)}x open interest${h.share?`, ${(h.share*100).toFixed(0)}% of all ${h.tk} options volume today`:''}\nPremium ~${money(h.prem)} · avg price $${h.px1.toFixed(2)}${h.iv?` · IV ${Math.round(h.iv*100)}%`:''}${h.delta!=null?` · delta ${(+h.delta).toFixed(2)}`:''}\n${h.upx?`${h.tk} ${f2(h.upx)} · strike ${Math.abs(mny).toFixed(1)}% ${mny>=0?'out of':'in'} the money\n`:''}Traded ${h.side}\nRead: ${h.read}\n(Options data 15 min delayed. Not a trade signal by itself.)`}
+  return`${fmtExp(h.exp)} $${h.K} ${h.call?'Call':'Put'} (${h.dte===0?'expires today':`expires in ${h.dte}d`})\nVolume ${h.vol.toLocaleString()} vs OI ${h.oi.toLocaleString()} (${h.ratio.toFixed(1)}x)\nVolume analysis: ${h.ratio>=5?'VERY HEAVY':h.ratio>=2?'HEAVY':'ABOVE NORMAL'}, ${h.ratio.toFixed(1)}x open interest${h.share?`, ${(h.share*100).toFixed(0)}% of all ${h.tk} options volume today`:''}\nPremium ~${money(h.prem)} · avg price $${h.px1.toFixed(2)}${h.iv?` · IV ${Math.round(h.iv*100)}%`:''}${h.delta!=null?` · delta ${(+h.delta).toFixed(2)}`:''}\n${h.upx?`${h.tk} ${f2(h.upx)} · strike ${Math.abs(mny).toFixed(1)}% ${mny>=0?'out of':'in'} the money\n`:''}Traded ${h.side}\nRead: ${h.read}\n(${LIVE?'Live options data. ':'Options data 15 min delayed. '}Not a trade signal by itself.)`}
 async function scanUOA(){const d=today();st.uoa=st.uoa||{};const pick=[];
   for(const tk of CFG.uoaWatch){try{const{px,rows}=await chainAll(tk);let n=0;
       for(const h of uoaHits(tk,px,rows)){if(n>=CFG.uoaMax)break;const key=d+'|'+h.sym,prev=st.uoa[key];if(prev&&h.vol<prev*2)continue;n++;pick.push(h)}}
@@ -510,6 +519,8 @@ if(process.argv.includes('--ping')){const L=['Signal bot is connected.'];
   if(CFG.alpKey){try{const m=await alp('/v1beta1/screener/stocks/movers',{top:3});L.push('Movers (Alpaca): OK, top gainer now '+((m.gainers||[])[0]?m.gainers[0].symbol+' '+m.gainers[0].percent_change.toFixed(1)+'%':'none'))}catch(e){L.push('Movers (Alpaca): ERROR '+e.message.slice(0,60))}
     try{const a=await alpTrade('/v2/assets',{status:'active',asset_class:'us_equity'});L.push('Pre-market scan (Alpaca): OK, '+a.length+' stocks')}catch(e){L.push('Pre-market scan (Alpaca): ERROR '+e.message.slice(0,60))}}
   else L.push('Alpaca keys: MISSING (no PUMPING/DUMPING/PREMARKET alerts)');
+  try{const j=await api('/v3/snapshot/options/SPY',{limit:20,'expiration_date.gte':ymd(new Date(Date.now()+7*864e5))}),R=j.results||[],q=R.find(x=>x.last_quote),tf=q&&(q.last_quote.timeframe||(q.underlying_asset||{}).timeframe||'');
+    L.push(!q?'Options prices: DELAYED 15 min, no bid/ask on this plan':/DELAY/i.test(tf)?'Options prices: bid/ask OK but DELAYED':'Options prices: LIVE bid/ask')}catch(e){L.push('Options prices: ERROR '+e.message.slice(0,60))}
   if(!CFG.tp)L.push('Auto orders (TradersPost): OFF, no webhook secret');else if(!TP_OK)L.push('Auto orders (TradersPost): ERROR, the secret is not a TradersPost webhook link');
   else{let sym='SPY';try{const j=await api('/v3/snapshot/options/SPY',{limit:1,contract_type:'call','expiration_date.gte':ymd(new Date(Date.now()+7*864e5))});sym=occ(j.results[0].details.ticker)||sym}catch(e){}
     const t=await tpSend({ticker:sym,action:'buy',orderType:'limit',limitPrice:.01,quantity:1,test:true});L.push(t.ok?`Auto orders (TradersPost): OK, test signal accepted, no order placed`:`Auto orders (TradersPost): ERROR ${t.msg}`);L.push(`Auto limits: ${CFG.autoQty} contract, $${CFG.autoDay} a day`)}
