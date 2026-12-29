@@ -1,5 +1,5 @@
 // Signal Desk bot: runs the same rules as the app and pushes BUY / SELL HALF / SELL alerts to your phone.
-// v8: SPY and QQQ dip alert (paper), practice BUY signals, SPY and QQQ backtest.
+// v9: pre-market to after hours, no limit on options signals. BOT CHECK health report. SPY and QQQ dip alert (paper), practice BUY signals, SPY and QQQ backtest.
 // v3.5: ready for live options data. Uses the live bid/ask when the plan sends it, and the test push says LIVE or DELAYED.
 // v3.3: option prices are moved from 15 minutes ago to now, using the live stock price.
 // v3.2: $500 account setup. Lower-priced stocks, 1 contract, $250 most per trade, one automatic trade open at a time, $100 planned loss a day.
@@ -24,13 +24,13 @@ const CFG = {
   dry: env.DRY_RUN === '1',     // print alerts instead of pushing
   // Unusual options activity (high volume + high open interest)
   uoa: env.UOA !== '0',
-  uoaWatch: (env.UOA_WATCHLIST || env.WATCHLIST || 'SPY,QQQ,AAPL,NVDA,TSLA,AMD,META,AMZN').split(',').map(s => s.trim().toUpperCase()).filter(Boolean),
+  uoaWatch: (env.UOA_WATCHLIST || 'SPY,QQQ,IWM,AAPL,NVDA,TSLA,AMD,META,AMZN,MSFT,GOOGL,PLTR,HOOD,INTC,MU,AVGO').split(',').map(s => s.trim().toUpperCase()).filter(Boolean),
   uoaVol: +(env.UOA_MIN_VOLUME || 2000),
   uoaOI: +(env.UOA_MIN_OI || 1000),
   uoaRatio: +(env.UOA_MIN_RATIO || 1),
   uoaPrem: +(env.UOA_MIN_PREMIUM || 250000),
   uoaDte: +(env.UOA_MAX_DTE || 45),
-  uoaMax: +(env.UOA_MAX_PER_TICKER || 1),
+  uoaMax: +(env.UOA_MAX_PER_TICKER || 5),
   uoaMaxScan: +(env.UOA_MAX_PER_SCAN || 4),
   // Market movers: pumping / dumping stocks incl. penny stocks (free Alpaca screener + FINRA short volume)
   alpKey: env.ALPACA_KEY || '', alpSecret: env.ALPACA_SECRET || '',
@@ -204,7 +204,7 @@ const f2=x=>(+x).toFixed(2);
 let lastPush=0;const tagFor=title=>/^PREMARKET/.test(title)?'sunrise':/^PUMPING/.test(title)?'rocket':/^DUMPING/.test(title)?'chart_with_downwards_trend':/^UNUSUAL/.test(title)?'fire':/^BUY/.test(title)?'green_circle':/^SELL HALF/.test(title)?'moneybag':/^SELL/.test(title)?'red_circle':/^WARNING/.test(title)?'warning':'no_entry';
 async function push(title,msg,up){const line=`[${new Date().toLocaleTimeString('en-US',{timeZone:'America/New_York'})} ET] ${title}: ${msg}`;console.log(line);
   st.alerts=st.alerts||[];st.alerts.push({id:'b'+Date.now().toString(36)+Math.random().toString(36).slice(2,6),time:Math.floor(Date.now()/1000),title,message:msg});st.alerts=st.alerts.slice(-120);// backup copy the app can read
-  const me=st.alerts.at(-1),extra=/^(PREMARKET|PUMPING|DUMPING|UNUSUAL)/.test(title);if(extra){const k='x'+today();st.sent[k]=(st.sent[k]||0)+1;if(st.sent[k]>10){me.push='not sent, daily limit for extra alerts';return}}
+  const me=st.alerts.at(-1),extra=/^(PREMARKET|PUMPING|DUMPING)/.test(title);if(extra){const k='x'+today();st.sent[k]=(st.sent[k]||0)+1;if(st.sent[k]>10){me.push='not sent, daily limit for extra alerts';return}}
   if(CFG.dry||!CFG.topic)return;
   for(let tries=0;tries<(extra?1:4);tries++){const wait=lastPush+11000-Date.now();if(wait>0)await sleep(wait);lastPush=Date.now();// ntfy allows ~1 message per 10 s per IP once its burst is used up
     try{const h={Title:title,Priority:'urgent',Tags:tagFor(title)};if(env.NTFY_TOKEN)h.Authorization='Bearer '+env.NTFY_TOKEN;
@@ -335,9 +335,7 @@ async function scanUOA(){const d=today();st.uoa=st.uoa||{};const pick=[];
       for(const h of uoaHits(tk,px,rows)){if(n>=CFG.uoaMax)break;const key=d+'|'+h.sym,prev=st.uoa[key];if(prev&&h.vol<prev*2)continue;n++;pick.push(h)}}
     catch(e){console.error('UOA',tk,e.message)}}
   pick.sort((a,b)=>b.prem-a.prem);let sent=0;
-  for(const h of pick.slice(0,CFG.uoaMaxScan)){st.uoa[d+'|'+h.sym]=h.vol;sent++;const ctx=await context(h.tk,h.exp,1);
-    let plan='';if(h.upx){const dir=h.call?1:-1,a=await dailyATR(h.tk),pl=stockPlan(h.upx,dir,a&&(h.dte<=7?a/1.5:a),8);plan=planLines(h.tk,pl,dir,optPlan(h,pl,h.call),`${fmtExp(h.exp)} $${h.K} ${h.call?'Call':'Put'}`)}
-    await push(`UNUSUAL ${h.call?'CALLS':'PUTS'} ${h.tk}`,uoaMsg(h).replace('\n(Options data',`\n${plan?(h.side==='side unknown'?'Your data plan does not show whether buyers or sellers did this, so it is not a direction signal.\n':'')+plan+'\n':''}${ctx}\n(Options data`),h.call)}
+  for(const h of pick){st.uoa[d+'|'+h.sym]=h.vol;sent++;const d0=/^Bull/.test(h.read)?1:/^Bear/.test(h.read)?-1:0;(st.flow=st.flow||[]).push({k:h.sym,prem:h.prem,d:d0,line:`${d0>0?'▲':d0<0?'▼':'•'} ${h.tk} ${fmtExp(h.exp)} $${h.K} ${h.call?'Call':'Put'} · vol ${h.vol.toLocaleString()} / OI ${h.oi.toLocaleString()} · ${money(h.prem)} at $${h.px1.toFixed(2)} · ${h.side.replace(/ \(.*/,'')}`})}
   for(const k of Object.keys(st.uoa))if(!k.startsWith(d))delete st.uoa[k];saveSt();return sent}
 
 /* ---------- market movers: pumping / dumping ---------- */
@@ -637,18 +635,25 @@ async function sweeps(tk,mins=SW.mins,since=0){try{const G=bursts(await sweepRow
       const pos=(x.px-q.bid_price)/(q.ask_price-q.bid_price),call=/\d{6}C\d{8}$/.test(x.sym),side=pos>=.7?1:pos<=.3?-1:0;if(!side)continue;const d=call?side:-side;if(d>0)up+=x.usd;else dn+=x.usd;L.push({...x,d,side,call})}
     const t=up+dn;return{ok:true,usd:t,up:t?up/t:.5,L,dir:t>=SW.min?(up/t>=SW.share?1:up/t<=1-SW.share?-1:0):0}}catch(e){console.error('sweeps',tk,e.message.replace(/apiKey=[^&\s]+/g,''));return{ok:false,usd:0,up:.5,L:[],dir:0}}}
 const sweepTxt=x=>{const m=/(\d{2})(\d{2})(\d{2})([CP])(\d{8})$/.exec(x.sym);return`${x.side>0?'bought':'sold'} ${x.n.toLocaleString()} of the ${fmtExp(`20${m[1]}-${m[2]}-${m[3]}`)} $${+m[5]/1000} ${m[4]==='C'?'Call':'Put'}, ${money(x.usd)}, ${agoTxt(x.t1)}`};
+const RUN0=Date.now();
 const DAYK=['InPlay','Sweep'],isDay=p=>DAYK.includes(p.kind);
-const autoOn=()=>TP_OK&&!fs.existsSync('STOP')&&(fs.existsSync('PAPER')||proven()),lim=()=>autoOn()?{t:CFG.maxT,l:CFG.maxL}:{t:6,l:3};// alerts only: up to 6 a day, stop after 3 losses
+const autoOn=()=>TP_OK&&!fs.existsSync('STOP')&&(fs.existsSync('PAPER')||proven()),lim=()=>autoOn()?{t:CFG.maxT,l:CFG.maxL}:{t:Infinity,l:Infinity};// practice signals have no limit. Real orders keep theirs
 const dayFull=()=>{const L=plans().filter(isDay),m=lim();return L.length>=m.t||L.filter(p=>p.r!=null&&p.r<0).length>=m.l};
 const setups=()=>{const p=P4(),L=[p];if(p.or!==30)L.push({...p,or:30,from:0});if(p.or!==60||p.from)L.push({...p,or:60,from:0});return L};const ENTRY_END=()=>Math.min(906,CLOSE-54);
+// plain reason a busy stock is not a signal right now, checked in the same order as readSetup
+function whyNot(T,c){const n=T.length-1,b=T[n],nd=Math.sign(c.news.reduce((s,x)=>s+x.d,0));if(!c.news.length)return'no news today';if(!nd)return'news has no clear direction';const L=nd>0,W=L?'up':'down';if(T[0].min!==570||T.filter(x=>x.min<600).length<5)return'opening prices are missing';if(n<12)return`good news ${W}, still too early`;
+  const box=T.slice(n-12,n),lv=L?Math.max(...box.map(x=>x.h)):Math.min(...box.map(x=>x.l)),out=nd*(b.c-lv)>0;let pv=0,vv=0;for(const x of T){pv+=(x.h+x.l+x.c)/3*x.v;vv+=x.v}const vw=nd*(b.c-pv/(vv||1))>0,ch=chart15(c.h15,T,nd),miss=[];
+  if(!out)miss.push(`needs ${L?'above':'below'} ${f2(lv)}, now ${f2(b.c)}`);if(!vw)miss.push(`${L?'below':'above'} VWAP`);if(!ch)miss.push('chart history missing');else if(!ch.ok)miss.push('15-minute chart disagrees');return`news points ${W}, ${miss.length?miss.join(', '):'all checks pass'}`}
 async function scanInPlay(){if(fs.existsSync('NOBUY'))return;const now=Date.now(),d=today();const PS=setups(),P=PS[0],rvOf=(x,m)=>Math.max(...PS.map(q=>{const a=q.or===5?m.av5:m.avgOpen;return a>0?(q.or===5?x.o5:x.ov)/a:0}));if(etMin(now)<Math.min(...PS.map(q=>570+q.or))||etMin(now)>=ENTRY_END())return;const pr=await prep(),B=await multiBars(Object.keys(pr.m),new Date(now-9*36e5).toISOString()),X={};
   for(const s in B){const D=toDays(B[s].filter(b=>b.t+3e5<=now)).at(-1);if(D&&D.day===d)X[s]=D}
   const sd=spyDir(X.SPY&&X.SPY.T),hot=Object.keys(X).filter(s=>s!=='SPY').map(s=>({s,rv:rvOf(X[s],pr.m[s])})).filter(x=>x.rv>=P.rv).sort((a,b)=>b.rv-a.rv);
-  st.hot={d,L:hot.slice(0,12).map(x=>x.s)};if(!hot.length){console.log('in play: none');return}
+  st.hot={d,L:hot.slice(0,12).map(x=>x.s)};const H=st.health={v:'9',t:now,started:RUN0,loaded:Object.keys(X).length,ready:Object.keys(pr.m).length,busy:hot.length};if(!hot.length){console.log('in play: none');return}
   const W=await multiNews(hot.slice(0,50).map(x=>x.s),new Date(Math.min(...hot.map(x=>pr.m[x.s].prevEnd))).toISOString()),get=s=>(W[s]||[]).filter(n=>n.t>=pr.m[s].prevEnd);
+  H.news=newsSrc;H.headlines=hot.slice(0,50).reduce((a,x)=>a+get(x.s).length,0);H.why=Object.fromEntries(hot.slice(0,12).map(x=>[x.s,`${x.rv.toFixed(1)}x volume, ${whyNot(X[x.s].T,{...pr.m[x.s],news:get(x.s)})}`]));
+  const slot=[[780,'c'],[660,'b'],[0,'a']].find(z=>etMin(now)>=z[0])[1]+d;if(!st.sent['hp'+slot]){st.sent['hp'+slot]=1;saveSt();await push('BOT CHECK',`Working. ${H.loaded} stocks checked, ${H.busy} busy, ${H.headlines} headlines from ${H.news}.\nSignals so far today: ${plans().filter(isDay).length}\n${Object.entries(H.why).slice(0,6).map(([k,v])=>`${k}: ${v}`).join('\n')}`,true)}
   if(!st.sent['play'+d]){st.sent['play'+d]=1;saveSt();await push('STOCKS IN PLAY',hot.slice(0,6).map(x=>{const n=get(x.s).at(-1),c=X[x.s].c;return`${x.s} ${f2(c)} (${c>=pr.m[x.s].prevClose?'+':''}${((c/pr.m[x.s].prevClose-1)*100).toFixed(1)}%) opening volume ${x.rv.toFixed(1)}x${n?`\n  ${n.h.slice(0,90)}`:''}`}).join('\n')+'\nWaiting for a breakout with news and volume behind it. Not a buy signal yet.',true)}
   const S=[];for(const{s}of hot){const c={...pr.m[s],news:get(s),spy:sd},g=PS.map(q=>readSetup(X[s].T,c,q)).find(Boolean),b=X[s].T.at(-1);if(!g||now-(b.t+3e5)>4*60000)continue;console.log('setup',s,g.dir,g.score,g.why.join(' | '));if(g.ok)S.push({s,g,b})}
-  for(const{s,g,b}of S.sort((a,c)=>c.g.score-a.g.score)){const id=`${s}|play|${d}`;if(st.seen[id]||st.seen[`${s}|sweep|${d}`])continue;if(activePlans().some(isDay)||dayFull())break;st.seen[id]=1;saveSt();if(await openPlay(s,g,b))break}}
+  for(const{s,g,b}of S.sort((a,c)=>c.g.score-a.g.score)){const id=autoOn()?`${s}|play|${d}`:`${s}|play|${d}|${g.dir}`;if(st.seen[id]||st.seen[`${s}|sweep|${d}`])continue;if(autoOn()&&activePlans().some(isDay)||dayFull())break;st.seen[id]=1;saveSt();if(await openPlay(s,g,b)&&autoOn())break}}
 async function scanSweeps(){const now=Date.now(),d=today();if(etMin(now)<CFG.start||etMin(now)>=846||!st.hot||st.hot.d!==d||!CFG.key||env.SWEEP_TRADES!=='1')return;if(activePlans().some(isDay)||dayFull())return;const pr=await prep();
   for(const s of st.hot.L){const id=`${s}|sweep|${d}`;if(st.seen[id]||st.seen[`${s}|play|${d}`]||!pr.m[s])continue;const w=await sweeps(s);if(!w.dir)continue;const last=Math.max(...w.L.filter(x=>x.d===w.dir).map(x=>x.t1));if(now-last>4*60000)continue;
     const T=(toDays((await multiBars([s],new Date(now-9*36e5).toISOString()))[s]).at(-1)||{});if(T.day!==d||T.T.length<7)continue;const b=T.T.at(-1);if(now-b.t>9*60000||spyDir(T.T)!==w.dir)continue;// price must be on the sweep's side of VWAP
@@ -722,22 +727,42 @@ async function scanDip(){const m=etMin(Date.now()),d=today();if(m>=CLOSE-90&&m<C
   for(const k of Object.keys(st.dipDone))if(!k.includes(d))delete st.dipDone[k]}
 const dipLine=()=>{const o=dips();return o.length?`Dip trades open: ${o.map(q=>`${q.tk} ${occTxt(q)} from ${q.day.slice(5)}`).join(', ')}`:`No dip trade open.${st.dipLast?` ${Object.values(st.dipLast).join(', ')} (a dip needs under 10)`:''}`};
 
+/* ---------- pre-market 1:00-6:25 AM PT and after hours 1:05-5:00 PM PT: news and movers ---------- */
+const GTH=new Set('AAPL,AMD,AMZN,AVGO,BABA,BAC,F,GOOG,GOOGL,HOOD,INTC,META,MRVL,MSFT,MU,NFLX,NOK,NVDA,ORCL,PFE,PLTR,SNDK,TSLA,TSM,GLD,IWM,QQQ,SPY,XLF'.split(','));// options that also trade 4:30-6:25 AM and 1:00-1:15 PM PT
+async function extContract(tk,px,dir){if(!CFG.key)return null;const d=n=>ymd(new Date(Date.now()+n*864e5)),call=dir>0;const j=await api(`/v3/snapshot/options/${tk}`,{contract_type:call?'call':'put','expiration_date.gte':d(7),'expiration_date.lte':d(30),'strike_price.gte':(px*(call?.99:.9)).toFixed(2),'strike_price.lte':(px*(call?1.1:1.01)).toFixed(2),limit:250});
+  return(j.results||[]).map(r=>{const q=r.last_quote||{};return{K:r.details.strike_price,exp:r.details.expiration_date,bid:q.bid||0,ask:q.ask||0,at:(q.last_updated||0)/1e6,oi:r.open_interest||0,iv:r.implied_volatility||0}}).filter(o=>o.ask>=CFG.minOpt&&o.ask*100<=CFG.maxCost&&o.bid>0&&o.oi>=200).sort((a,b)=>Math.abs(a.K-px)-Math.abs(b.K-px)||a.exp.localeCompare(b.exp))[0]||null}
+async function scanExt(){const m=etMin(Date.now()),pre=m>=240&&m<565,post=m>=CLOSE+5&&m<CLOSE+240;if(!pre&&!post||!CFG.alpKey)return;const bk=Math.floor(Date.now()/3e5);if(st.extB===bk)return;st.extB=bk;const d=today(),key=d+(pre?'a':'p');if(!st.ext||st.ext.key!==key)st.ext={key,seen:{}};
+  const syms=[...new Set([...UNI,...GTH])],S={};for(let i=0;i<syms.length;i+=100){const j=await snapshots(syms.slice(i,i+100));Object.assign(S,j.snapshots||j)}
+  const M=[];for(const s of syms){const x=S[s],lt=x&&x.latestTrade,db=x&&x.dailyBar,pb=x&&x.prevDailyBar;if(!lt||!db)continue;const base=pre?(ymd(new Date(db.t))===d?pb&&pb.c:db.c):db.c;if(!base||Date.now()-Date.parse(lt.t)>40*60000)continue;M.push({s,p:lt.p,pct:(lt.p/base-1)*100})}
+  const mon=etParts().wd==='Mon',close0=pre?Date.now()-(m+8*60+(mon?2880:0))*60000:closeMs(),W=await multiNews(syms,new Date(close0).toISOString()).catch(e=>{console.error('ext news',e.message);return{}}),big=[];
+  for(const x of M){const N=(W[x.s]||[]).filter(n=>n.t>=close0),nd=Math.sign(N.reduce((a,n)=>a+n.d,0)),dir=Math.sign(x.pct),h=(N.filter(n=>n.d===dir).at(-1)||N.at(-1)),ok=Math.abs(x.pct)>=3||(nd&&nd===dir&&Math.abs(x.pct)>=1);if(!ok)continue;const p=st.ext.seen[x.s];if(p!=null&&Math.abs(x.pct-p)<3)continue;big.push({...x,dir,nd,h})}
+  st.extHealth={t:Date.now(),pre,prices:M.length,news:newsSrc,headlines:Object.values(W).reduce((a,x)=>a+x.length,0),found:big.length};if(!big.length){saveSt();return}
+  big.sort((a,b)=>(b.nd===b.dir)-(a.nd===a.dir)||Math.abs(b.pct)-Math.abs(a.pct));const open=pre?m>=450:m<CLOSE+15,L=[];let q=0;
+  for(const x of big.slice(0,8)){st.ext.seen[x.s]=x.pct;const g=GTH.has(x.s);let c=null;if(g&&open&&q<4){q++;try{c=await extContract(x.s,x.p,x.dir)}catch(e){console.error('ext contract',x.s,e.message.replace(/apiKey=[^&\s]+/g,''))}}
+    L.push(`${x.s} ${f2(x.p)} (${x.pct>=0?'+':''}${x.pct.toFixed(1)}%)${x.h?`\n  ${x.nd===x.dir?'News agrees':'News'}: ${x.h.h.slice(0,90)}`:'\n  No news found'}${c?`\n  To watch: ${fmtExp(c.exp)} $${c.K} ${x.dir>0?'Call':'Put'}, bid $${c.bid.toFixed(2)} ask $${c.ask.toFixed(2)}`:g?(pre&&m<450?'\n  Its options open 4:30 AM PT':''):`\n  Its options open 6:30 AM PT${pre?'':' next market day'}`}`)}
+  saveSt();await push(pre?'PRE-MARKET OPTIONS WATCH':'AFTER-HOURS OPTIONS WATCH',`${L.join('\n')}\nStock prices can be 15 minutes old. Outside regular hours use limit orders only, and expect wide spreads. Untested, so not a buy signal.`,true)}
+/* ---------- every unusual options trade, one message each 15 minutes, no limit ---------- */
+async function flowDigest(force){const F=st.flow||[];if(!F.length||(!force&&Date.now()-(st.flowAt||0)<15*60000))return;st.flowAt=Date.now();st.flow=[];saveSt();const best=new Map();for(const x of F)best.set(x.k,x);const A=[...best.values()].sort((a,b)=>b.prem-a.prem),up=A.filter(x=>x.d>0).reduce((s,x)=>s+x.prem,0),dn=A.filter(x=>x.d<0).reduce((s,x)=>s+x.prem,0);
+  for(let i=0;i<A.length;i+=22)await push(`OPTIONS FLOW ${A.length>22?`(${i/22+1} of ${Math.ceil(A.length/22)}) `:''}${A.length} trades`,`${i?'':`Bullish ${money(up)} · Bearish ${money(dn)}\n`}${A.slice(i,i+22).map(x=>x.line).join('\n')}${i+22>=A.length?'\nThis shows what others traded. Not a buy signal.':''}`,true)}
+
 /* ---------- schedule ---------- */
 const etParts=()=>{const d=new Date(),wd=d.toLocaleDateString('en-US',{timeZone:'America/New_York',weekday:'short'}),hm=d.toLocaleTimeString('en-GB',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit'});return{wd,hm,weekday:!['Sat','Sun'].includes(wd)}};
 const cache=new Map();
 async function tick(){const {hm,weekday}=etParts();if(!weekday||!await marketOpen())return;const d=today(),end=`${String(Math.floor(CLOSE/60)).padStart(2,'0')}:${String(CLOSE%60).padStart(2,'0')}`;
   if(hm>='09:00'&&hm<'09:30'&&!st.sent['pre'+d]){st.sent['pre'+d]=1;saveSt();
     const pf=proof(),au=!CFG.tp?'off, alerts only':fs.existsSync('STOP')?'stopped by the STOP file':paused()?`paused, ${paused()}`:fs.existsSync('PAPER')?'on, paper test':pf&&pf.pass?'on, backtest passed':'off until the backtest passes';
-    await push('GOOD MORNING',`Bot is on. Watching ${UNI.length} stocks. It only trades a breakout when the news and the 15-minute chart agree.\nSignals: ${P4().or===5?'6:40':'7:05'} AM to ${ptTime(Date.now()+(ENTRY_END()-1-etMin(Date.now()))*60000)} PT. Everything closes the same day unless you hold it.\nProfit: ${{bank:'sell at +20%',run:'lock in +20% and let winners run',eod:'let it run to the end of the day',mix:'sell at +20%, or lock +20% and run on a lotto day'}[P4().exit]}.\nDiscipline: up to ${lim().t} trades, done after ${lim().l} losses, one trade at a time, never twice in the same stock, never adds to a loser.\nAutomatic orders: ${au}\nBUY signals are practice. BUY DIP comes at ${ptTime(closeMs()-15*60000)} PT, only on dip days.\n${dipLine()}\nNo alert = no trade.`,true)}
+    await push('GOOD MORNING',`Bot is on. Watching ${UNI.length} stocks. It only trades a breakout when the news and the 15-minute chart agree.\nSignals: ${P4().or===5?'6:40':'7:05'} AM to ${ptTime(Date.now()+(ENTRY_END()-1-etMin(Date.now()))*60000)} PT. Everything closes the same day unless you hold it.\nProfit: ${{bank:'sell at +20%',run:'lock in +20% and let winners run',eod:'let it run to the end of the day',mix:'sell at +20%, or lock +20% and run on a lotto day'}[P4().exit]}.\n${autoOn()?`Order limits: ${CFG.maxT} trades, done after ${CFG.maxL} losses, one at a time.`:'No limit on signals.'} Also on: pre-market watch from 1:00 AM, options flow every 15 minutes, after-hours watch to 5:00 PM PT.\nAutomatic orders: ${au}\nBUY signals are practice. BUY DIP comes at ${ptTime(closeMs()-15*60000)} PT, only on dip days.\n${dipLine()}\nNo alert = no trade.`,true)}
   if(hm>='16:05'&&hm<'16:30'&&!st.sent['eod'+d]){st.sent['eod'+d]=1;saveSt();const L=plans(),tot=L.filter(p=>p.r!=null).reduce((a,p)=>a+p.r,0);
     const X=lotBook(),lpl=X.reduce((a,x)=>a+(x.mult!=null?x.cost*(x.mult-1):-x.cost),0),lline=X.length?`\nLotto: ${X.length} ticket${X.length>1?'s':''}, $${lotUsed()} used, estimated ${lpl>=0?'+':'-'}$${Math.abs(Math.round(lpl))}`:'';
     await push('MARKET CLOSED',(L.length?`Today: ${L.length} trades\n${L.map(p=>`${p.tk} ${p.r==null?'still open':(p.r>0?'+':'')+p.r+'R'}`).join('\n')}\nTotal: ${tot>=0?'+':''}${tot.toFixed(2)}R`:'No trades today. Waiting was the right call.')+lline+(scoreLine()?'\n'+scoreLine():'')+'\n'+dipLine()+(dipBook().length?'\n'+dipScore():''),true)}
   const scanDue=Date.now()-(st.lastScan||0)>=4*60000;if(scanDue&&hm>='08:00'&&hm<end)st.lastScan=Date.now();
   if(scanDue&&hm>='08:00'&&hm<'09:26'){try{await scanPremarket()}catch(e){console.error('Premarket',e.message)}}
+  try{await scanExt()}catch(e){console.error('extended',e.message);st.lastError={t:Date.now(),m:'extended: '+e.message.replace(/apiKey=[^&\s]+/g,'').slice(0,160)}}
+  if(CFG.uoa)try{await flowDigest(hm>=end)}catch(e){console.error('flow',e.message)}
   if(hm<'09:30'||hm>=end)return;
   if(CFG.alpKey&&CFG.key)try{await scanDip()}catch(e){console.error('dip',e.message)}
   if(CFG.alpKey){try{await managePlays()}catch(e){console.error('manage',e.message)}
-    const pb=Math.floor((Date.now()-20000)/300000);if(hm>='09:35'&&pb!==st.playBucket){st.playBucket=pb;try{await scanInPlay()}catch(e){console.error('in play',e.message)}}
+    const pb=Math.floor((Date.now()-20000)/300000);if(hm>='09:35'&&pb!==st.playBucket){st.playBucket=pb;try{await scanInPlay()}catch(e){console.error('in play',e.message);st.lastError={t:Date.now(),m:e.message.replace(/apiKey=[^&\s]+/g,'').slice(0,200)};if(!st.sent['err'+d]){st.sent['err'+d]=1;saveSt();await push('BOT PROBLEM',`The stock scan failed: ${st.lastError.m}\nSend this to Claude.`,false)}}}
     try{await scanSweeps()}catch(e){console.error('sweep scan',e.message)}}
   if(CFG.lotto&&CFG.key&&CFG.alpKey){try{await checkLotto()}catch(e){console.error('lotto check',e.message)}
     const lb=Math.floor((Date.now()-20000)/300000);if(hm>='10:05'&&hm<'13:30'&&lb!==st.lottoBucket){st.lottoBucket=lb;try{await scanLotto()}catch(e){console.error('lotto scan',e.message)}}}
@@ -790,10 +815,11 @@ function gitSave(){try{execSync('git add signal-bot-state.json && (git diff --ca
 if(process.argv.includes('--loop')){// one run covers the whole session: checks every minute, saves state every 5 min
   try{execSync('git config user.name "signal-bot" && git config user.email "signal-bot@users.noreply.github.com"')}catch(e){}
   const end=Date.now()+5.75*3600e3;let lastSave=Date.now();console.log('All-day mode until',new Date(end).toISOString());
-  while(Date.now()<end){const{hm,weekday}=etParts();if(!weekday||hm>='16:35')break;
+  while(Date.now()<end){const{hm,weekday}=etParts();if(!weekday||etMin(Date.now())>=1205)break;
     try{await tick()}catch(e){console.error(e)}saveSt();if(Date.now()-lastSave>5*60000){gitSave();lastSave=Date.now()}
     const next=Date.now()+60000-(Date.now()%60000)+2000;while(Date.now()<next){await sleep(Math.min(20000,Math.max(0,next-Date.now())));if(next-Date.now()>5000&&CFG.alpKey&&st.cal&&st.cal.open&&etMin(Date.now())<CLOSE)try{await managePlays()}catch(e){console.error('manage',e.message)}}}
-  saveSt();gitSave();process.exit(0)}
+  saveSt();gitSave();const p=etParts();if(p.weekday&&etMin(Date.now())<1190&&env.GITHUB_OUTPUT)fs.appendFileSync(env.GITHUB_OUTPUT,'chain=1\n');// more of today is left: start the next run
+  process.exit(0)}
 if(process.argv.includes('--once')){await tick();saveSt();process.exit(0)}// GitHub Actions mode
 if(!CFG.topic&&!CFG.dry)console.warn('NTFY_TOPIC not set: alerts print to console only');
 console.log(`Signal bot: ${CFG.watch.join(',')} on ${CFG.tf}, min score ${CFG.min}. Checking every minute during market hours (ET).`);
