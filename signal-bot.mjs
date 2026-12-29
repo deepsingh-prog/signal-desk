@@ -1,5 +1,5 @@
 // Signal Desk bot: runs the same rules as the app and pushes BUY / SELL HALF / SELL alerts to your phone.
-// Node 18+, no dependencies. Run:  POLYGON_KEY=xxx NTFY_TOPIC=your-secret-topic node signal-bot.mjs
+// v4: news + unusual volume + breakout + option sweeps. Same-day trades, live news and sweep exits, backtest gate.
 // v3.5: ready for live options data. Uses the live bid/ask when the plan sends it, and the test push says LIVE or DELAYED.
 // v3.3: option prices are moved from 15 minutes ago to now, using the live stock price.
 // v3.2: $500 account setup. Lower-priced stocks, 1 contract, $250 most per trade, one automatic trade open at a time, $100 planned loss a day.
@@ -187,10 +187,10 @@ async function autoBuy(p,o,rec){if(!CFG.tp)return'';if(!TP_OK)return'AUTO: no or
   if(etMin(Date.now())>=CLOSE-45)return'AUTO: no order. Too close to the market close.';
   const n=Math.min(o.qty,Math.max(1,Math.floor(CFG.autoQty))),lim=Math.floor(o.mid*1.03*100)/100,risk=Math.round(n*lim*CFG.autoStop),left=CFG.autoDay-autoUsed();
   if(risk>left)return`AUTO: no order. It could lose $${risk} and only $${Math.max(0,Math.round(left))} of today's $${CFG.autoDay} loss limit is left.`;
-  const gain=Math.max(15,Math.round(100*(o.v2/o.mid-1)));p.auto={sym,n,lim,risk,at:Date.now()};saveSt();
+  const gain=p.mode==='bank'?Math.round(100*BANK):p.mode==='run'?300:Math.max(15,Math.round(100*(o.v2/o.mid-1)));p.auto={sym,n,lim,risk,at:Date.now()};saveSt();
   const now=new Date(),res=CFG.dry?{ok:true}:await tpSend({ticker:sym,action:'buy',orderType:'limit',limitPrice:lim,quantity:n,quantityType:'fixed_quantity',timeInForce:'day',cancelAfter:180,time:now.toISOString(),expiresAt:new Date(+now+60000).toISOString(),stopLoss:{type:'stop',percent:CFG.autoStop},takeProfit:{percent:gain}});
   if(!res.ok){if(/^4/.test(res.msg)){delete p.auto;saveSt()}return`AUTO: order problem (${res.msg}). Check TradersPost before doing anything by hand.`}
-  return`AUTO: sent buy ${n} ${sym}, limit $${lim.toFixed(2)}, cancels in 3 minutes if not filled. Backup stop -${CFG.autoStop}%, target +${gain}%. Planned risk $${risk}, $${Math.round(CFG.autoDay-autoUsed())} left today.`}
+  return`AUTO: sent buy ${n} ${sym}, limit $${lim.toFixed(2)}, cancels in 3 minutes if not filled. Backup stop -${CFG.autoStop}%, ${p.mode==='run'?'no profit cap, the bot trails it':`limit sell at +${gain}%`}. Planned risk $${risk}, $${Math.round(CFG.autoDay-autoUsed())} left today.`}
 // Exits are safe to repeat: closing something already closed does nothing.
 async function autoSell(p){if(!p.auto||p.auto.out)return'';if(!TP_OK){return'\nAUTO: could not send the exit because the webhook is missing. Close it by hand.'}
   const res=CFG.dry?{ok:true}:await tpSend({ticker:p.auto.sym,action:'exit',orderType:'market',cancel:true,time:new Date().toISOString()},4);if(res.ok){p.auto.out=Date.now();saveSt();return`\nAUTO: sent exit for ${p.auto.sym}.`}
@@ -215,7 +215,7 @@ const gate=()=>{const L=plans(),C=TP_OK?L.filter(p=>p.auto):L,losses=C.filter(p=
   return{L,losses,locked:C.length>=CFG.maxT||losses>=CFG.maxL||L.length>=10}};
 async function exitPlan(p,px,why,r){const part=p.st==='t1'?'the rest':'the full position';p.st='closed';p.exit=px;p.why=why;
   if(r!=null)p.r=r;else{const m=(px-p.entry)*p.dir/Math.abs(p.entry-(p.stop0??p.stop));p.r=Math.round((p.half?.5+m/2:m)*100)/100}
-  saveSt();const au=await autoSell(p);await push(`SELL ALL ${p.tk} ${p.dir>0?'CALL':'PUT'}`,`Sell ${part}${p.opt?' of your '+p.opt.label:''} now. ${p.tk} is near ${f2(px)}\nWhy: ${why}\nTrade result: ${p.r>0?'+':''}${p.r}R${au}`,false)}
+  saveSt();const au=await autoSell(p);await push(`SELL ALL ${p.tk} ${p.dir>0?'CALL':'PUT'}`,`Sell ${part}${p.opt?' of your '+p.opt.label:''} now. ${p.tk} is near ${f2(px)}\nWhy: ${why}\nTrade result: ${p.r>0?'+':''}${p.r}R${p.gain!=null?`, option ${p.gain>=0?'+':''}${Math.round(100*p.gain)}%`:''}${au}`,false)}
 /* ---------- early warnings on the stock's own chart ---------- */
 const WARN=[['on the wrong side of VWAP',30],['9 EMA crossed 21 EMA against you',25],['heavy bar against you (2x volume)',25],['last 6 bars weaker than the 6 before',10],['no new best price in 12 bars',10]];
 function warnAt(B,i,p,X){const D=p.dir,b=B[i],n=B.findIndex(x=>x.t>p.t);if(n<0||i<n+1)return{score:0,why:[]};// needs two bars after entry
@@ -228,9 +228,10 @@ async function earlyWarn(p,all){const B=closedOnly(all);if(B.length<30)return;co
   const lvl=w.score>=55?2:w.score>=35?1:0;if(lvl>(p.lvl||0)){const m=(B[n].c-p.entry)*p.dir/Math.abs(p.entry-p.stop0),be=m>=.5&&p.dir*(p.entry-p.stop)>0;if(be){p.stop=p.entry;p.beAt=B[n].t}
     p.lvl=lvl;saveSt();await push(`WARNING ${p.tk} ${p.dir>0?'CALL':'PUT'}`,`Early warning ${w.score}/100${p.opt?' on your '+p.opt.label:''}. ${p.tk} is at ${f2(B[n].c)} (${m>=0?'+':''}${m.toFixed(1)}R)\nWhy: ${w.why.join(', ')}\n${be?'Move your stop to breakeven: ':'Your stop stays at: '}${p.tk} ${f2(p.stop)}\n${CFG.early&&lvl===2?'If the next bar looks the same you will get SELL ALL.':'Do not add to this trade.'}`,false)}
   else if(lvl<(p.lvl||0)){p.lvl=lvl;saveSt()}}
+const OLD=env.OLD_SIGNALS==='1';// the 15-minute trend setups lost money, so they are off
 const activePlans=()=>Object.entries(st.days).filter(([d])=>d>=ymd(new Date(Date.now()-60*864e5))).flatMap(([d,L])=>L.filter(p=>p.st!=='closed').map(p=>Object.assign(p,{day:d})));
 async function checkPlans(tk,B){const b=B.at(-1);if(!b)return;const swing=TF[CFG.tf].swing;
-  for(const p of activePlans()){if(p.tk!==tk)continue;const old=!swing&&p.day!==today(),after=B.filter(x=>x.t>p.t&&(swing||nyDay(x.t)===nyDay(p.t))&&(swing||(etMin(x.t)>=570&&etMin(x.t)<960)));
+  for(const p of activePlans()){if(p.tk!==tk||isDay(p))continue;const old=!swing&&p.day!==today(),after=B.filter(x=>x.t>p.t&&(swing||nyDay(x.t)===nyDay(p.t))&&(swing||(etMin(x.t)>=570&&etMin(x.t)<960)));
     if(!after.length){if(old)await exitPlan(p,p.entry,'Missed exit from '+p.day+': no later prices that day, counted as flat',0);continue}
     const L=p.dir>0;p.stop0=p.stop0??p.stop;const R=Math.abs(p.entry-p.stop0);
     for(const x of after){ if(p.st==='closed')break;if(x.t<(p.cur||0))continue;
@@ -476,30 +477,180 @@ async function checkLotto(){const L=lotBook().filter(x=>x.st!=='closed');if(!L.l
     else if(x.st==='half'){if(D*(px-x.t2S)>=0){await close('target 2 hit (4x)',4);continue}if(D*(px-x.entryPx)<=0){await close('price fell back to your entry, lock in the half you sold',Math.max(.05,est()));continue}}
     if(hm>=CLOSE-30&&x.st!=='closed')await close('hard exit 30 minutes before the close, never hold a lotto into the close',Math.max(.05,est()))}}
 
+/* ---------- v4 strategy: stocks in play (news + unusual volume + breakout), same-day only ---------- */
+const UNI=(env.UNIVERSE||'INTC,UBER,BAC,PFE,SOFI,F,HOOD,WFC,DAL,GM,AAL,CCL,NCLH,UAL,T,VZ,KO,DIS,NKE,SBUX,C,SCHW,PYPL,SNAP,PINS,RBLX,DKNG,MARA,RIOT,CLSK,RIVN,LCID,NIO,PLTR,AMD,NVDA,TSLA,AAPL,AMZN,META,MU,SMCI,COIN,AFRM,XOM,OXY,SLB,FCX,CSCO,ROKU,SHOP').split(',').map(s=>s.trim().toUpperCase()).filter(Boolean);
+const BASE_P={minScore:60,stopAtr:.4,exit:'mix'},T2R=4;
+// profit rules, in % of what the option cost, after the spread. bank: sell at +20%. run: once up 30% never give back below +20%, and keep two thirds of the best gain, with no cap.
+const BANK=.2,ARM=.3,KEEP=.65,floorOf=pk=>pk>=ARM?Math.max(BANK,pk*KEEP):null,runs=(P,g)=>P.exit==='run'||(P.exit==='mix'&&g.open>=3&&g.score>=75);//// T2R: profit target in units of the first risk
+const proof=()=>{try{const p=JSON.parse(fs.readFileSync('backtest.json','utf8'));return p.v===4?p:null}catch(e){return null}},proven=()=>{const p=proof();return!!p&&p.pass===true},P4=()=>{const p=proof();return p&&p.params?{...BASE_P,...p.params}:BASE_P};
+const offC=new Map();// New York clock without a slow date call per bar
+function nyT(t){const k=Math.floor(t/864e5);let o=offC.get(k);if(o==null){const n=k*864e5+72e6,p=new Date(n).toLocaleTimeString('en-GB',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit'});o=(+p.slice(0,2)-20)*36e5;offC.set(k,o)}const x=new Date(t+o);return{day:x.toISOString().slice(0,10),min:x.getUTCHours()*60+x.getUTCMinutes()}}
+const BULL=/\b(beats?|tops?|raises?|raised|upgrades?d?|surges?|soars?|jumps?|rall(?:y|ies)|gains?|higher|record|approv(?:al|es|ed)|wins?|awarded|partnership|buyback|to acquire|outperform|bullish)\b/gi;
+const BEAR=/\b(miss(?:es|ed)?|cuts?|lowers?|lowered|lower|downgrades?d?|plunges?|falls?|falling|drops?|slides?|sinks?|tumbles?|probe|investigat\w+|lawsuit|sues?|recalls?|halts?|offering|dilution|bankrupt\w*|warns?|weak|layoffs?|reject(?:s|ed)?|fraud|underperform|bearish)\b/gi;
+const newsDir=h=>Math.sign((h.match(BULL)||[]).length-(h.match(BEAR)||[]).length);
+// T: today's finished 5-minute bars (with .min). c: {atr,avgOpen,prevClose,news,spy}. Uses only what was known at the end of the last bar.
+function readSetup(T,c,P){const n=T.length-1,b=T[n],a=T[n-1];if(n<6||b.min<600||b.min>840||!(c.atr>0)||!(c.avgOpen>0))return null;
+  const OR=T.filter(x=>x.min<600);if(OR.length<5)return null;const hi=Math.max(...OR.map(x=>x.h)),lo=Math.min(...OR.map(x=>x.l)),dir=b.c>hi&&a.c<=hi?1:b.c<lo&&a.c>=lo?-1:0;if(!dir)return null;
+  let pv=0,vv=0;for(const x of T){pv+=(x.h+x.l+x.c)/3*x.v;vv+=x.v}const vw=vv?pv/vv:b.c;if(dir*(b.c-vw)<=0)return null;
+  const rv=OR.reduce((s,x)=>s+x.v,0)/c.avgOpen;if(rv<1.5)return null;
+  const end=b.t+3e5,N=c.news.filter(x=>x.t<end),nd=Math.sign(N.reduce((s,x)=>s+x.d,0)),chg=(b.c/c.prevClose-1)*100,av=T.slice(Math.max(0,n-12),n).reduce((s,x)=>s+x.v,0)/Math.min(12,n),bv=av?b.v/av:1;
+  let score=0;const why=[],add=(k,t)=>{score+=k;why.push(`${k>0?'+':''}${k} ${t}`)};
+  add(rv>=3?30:rv>=2?22:15,`opening volume ${rv.toFixed(1)}x normal`);
+  if(N.length){const h=N.filter(x=>x.d===dir).at(-1)||N.at(-1),s=h.h.length>90?h.h.slice(0,87)+'...':h.h;if(nd===dir)add(25,`news agrees: ${s}`);else if(nd===-dir)add(-25,`news points the other way: ${s}`);else add(10,`fresh news, no clear direction: ${s}`)}
+  if(dir*chg>=1)add(15,`${chg>0?'up':'down'} ${Math.abs(chg).toFixed(1)}% today`);
+  if(c.spy===dir)add(15,'SPY moving the same way');else if(c.spy===-dir)add(-10,'SPY moving the other way');
+  if(bv>=1.5)add(15,`breakout bar on ${bv.toFixed(1)}x volume`);
+  return{dir,score,why,rvol:bv,open:rv,ok:score>=P.minScore,R:P.stopAtr*c.atr,level:dir>0?hi:lo}}
+function spyDir(T){if(!T||T.length<2)return 0;let pv=0,vv=0;for(const x of T){pv+=(x.h+x.l+x.c)/3*x.v;vv+=x.v}const v=pv/(vv||1),c=T.at(-1).c;return c>v?1:c<v?-1:0}
+function dayCtx(days,k){// what is known before day k opens: average range, normal opening volume, last close, volatility
+  if(k<21)return null;const D=days.slice(k-21,k),tr=[],lr=[];for(let i=1;i<D.length;i++){tr.push(Math.max(D[i].h,D[i-1].c)-Math.min(D[i].l,D[i-1].c));lr.push(Math.log(D[i].c/D[i-1].c))}
+  const m=lr.reduce((s,x)=>s+x,0)/lr.length,sd=Math.sqrt(lr.reduce((s,x)=>s+(x-m)**2,0)/(lr.length-1)),L=D.slice(-14);
+  return{atr:tr.slice(-14).reduce((s,x)=>s+x,0)/14,avgOpen:L.reduce((s,x)=>s+x.ov,0)/14,prevClose:D.at(-1).c,prevEnd:D.at(-1).end,iv:Math.min(1.5,Math.max(.2,sd*Math.sqrt(252)*1.15))}}
+function toDays(B){const out=[];let d=null;for(const b of B){const x=nyT(b.t);if(x.min<570||x.min>=960)continue;b.min=x.min;if(!d||d.day!==x.day){d={day:x.day,T:[],h:-1e9,l:1e9,ov:0};out.push(d)}d.T.push(b);d.h=Math.max(d.h,b.h);d.l=Math.min(d.l,b.l);d.c=b.c;d.end=b.t+3e5;if(x.min<600)d.ov+=b.v}return out}
+async function multiBars(syms,start,end,log){const out={};syms.forEach(s=>out[s]=[]);
+  for(let i=0;i<syms.length;i+=25){let token=null,n=0;do{const q={symbols:syms.slice(i,i+25).join(','),timeframe:'5Min',start,limit:10000,adjustment:'split',feed:'iex'};if(end)q.end=end;if(token)q.page_token=token;
+      let j;for(let k=0;;k++)try{j=await alp('/v2/stocks/bars',q);break}catch(e){if(k>=4)throw e;await sleep(/429/.test(e.message)?20000:3000*(k+1))}
+      for(const[s,a]of Object.entries(j.bars||{}))for(const b of a)out[s].push({t:Date.parse(b.t),o:b.o,h:b.h,l:b.l,c:b.c,v:b.v});token=j.next_page_token;if(log&&++n%20===0)console.log('bars',i,n);if(log)await sleep(310)}while(token)}
+  return out}
+async function multiNews(syms,start,end,log){const out={};syms.forEach(s=>out[s]=[]);
+  for(let i=0;i<syms.length;i+=10){let token=null,n=0;do{const q={symbols:syms.slice(i,i+10).join(','),start,limit:50,sort:'asc'};if(end)q.end=end;if(token)q.page_token=token;
+      let j;for(let k=0;;k++)try{j=await alp('/v1beta1/news',q);break}catch(e){if(k>=4)throw e;await sleep(/429/.test(e.message)?20000:3000*(k+1))}
+      for(const x of j.news||[]){const y=x.symbols||[];if(y.length>4||!x.headline)continue;const h=String(x.headline).replace(/\s+/g,' ').trim(),r={t:Date.parse(x.created_at),h,d:newsDir(h)};for(const s of y)if(out[s])out[s].push(r)}
+      token=j.next_page_token;if(log&&++n%50===0)console.log('news',i,n);if(log)await sleep(310)}while(token&&n<4000)}
+  return out}
+/* ---------- backtest: node signal-bot.mjs --backtest ---------- */
+const SPREAD=.05,FEES=2.4;// round trip: option spread as part of price, and dollars per contract
+function playOut(T,i,s,c,run){// enter at the next bar's open, then manage exactly like the live bot
+  const e=T[i+1];if(!e)return null;const E=e.o,R=s.R,K=E,Y=17/365,p0=bs(E,K,Y,c.iv,s.dir>0).p,val=(x,m)=>bs(x,K,Y-m/1440/365,c.iv,s.dir>0).p;let stop=E-s.dir*R,px=null,why='',j=i+1;
+  const gain=(x,m)=>val(x,m)*(1-SPREAD/2)/(p0*(1+SPREAD/2))-1,done=(g,x,w)=>({ret:g-FEES/(p0*100),r:s.dir*(x-E)/R,why:w,j,p0});let pk=0;
+  for(;j<T.length;j++){const b=T[j],lo=s.dir>0?b.l:b.h,hi=s.dir>0?b.h:b.l,m=b.min-e.min+5,fl=run?floorOf(pk):null;
+    if(fl!=null&&gain(lo,m)<=fl)return done(Math.min(fl,gain(b.o,m)),lo,'profit lock');// worst case first inside each bar
+    if(s.dir*(lo-stop)<=0){px=s.dir*(b.o-stop)<0?b.o:stop;why=stop===E?'breakeven':'stop';break}
+    if(val(lo,m)<=p0*.65)return done(.65*(1-SPREAD/2)/(1+SPREAD/2)-1,lo,'option -35%');
+    const g=gain(hi,m);if(!run&&g>=BANK)return done(BANK,hi,'+20%');pk=Math.max(pk,g);
+    if(s.dir*(hi-E)>=1.5*R)stop=E;
+    if(b.min>=940){px=b.c;why='end of day';break}}
+  if(px==null){j=T.length-1;px=T[j].c;why='end of day'}
+  return{ret:val(px,T[j].min-e.min+5)*(1-SPREAD/2)/(p0*(1+SPREAD/2))-1-FEES/(p0*100),r:s.dir*(px-E)/R,why,j,p0}}
+function simulate(D,P,maxCost){// D: {sym:{days,news}}, SPY included. One trade at a time, at most 3 a day, like the live bot
+  const out=[],spy=new Map(D.SPY.days.map(d=>[d.day,d.T])),by=new Map();
+  for(const[s,x]of Object.entries(D)){if(s==='SPY')continue;x.days.forEach((d,k)=>{const c=x.ctx[k];if(!c||d.ov<1.5*c.avgOpen)return;if(!by.has(d.day))by.set(d.day,[]);by.get(d.day).push({s,d,c,x})})}
+  for(const day of[...by.keys()].sort()){const ST=spy.get(day);if(!ST)continue;const ev=[];
+    for(const{s,d,c,x}of by.get(day)){const N=x.news.filter(n=>n.t>=c.prevEnd&&n.t<d.end);
+      for(let i=6;i<d.T.length-1;i++){const b=d.T[i];if(b.min<600||b.min>840)continue;const g=readSetup(d.T.slice(0,i+1),{...c,news:N,spy:spyDir(ST.filter(q=>q.t<=b.t))},P);if(g&&g.ok)ev.push({s,t:b.t,i,g,c,T:d.T})}}
+    ev.sort((a,b)=>a.t-b.t||b.g.score-a.g.score);let free=0,n=0,bad=0;const used=new Set();
+    for(const e of ev){if(n>=CFG.maxT||bad>=CFG.maxL)break;if(e.t<free||used.has(e.s))continue;const r=playOut(e.T,e.i,e.g,e.c,runs(P,e.g));if(!r)continue;if(maxCost&&(r.p0*100>maxCost||r.p0<CFG.minOpt))continue;n++;if(r.r<0)bad++;used.add(e.s);free=e.T[r.j].t;out.push({day,s:e.s,open:e.T[0].t,at:e.t+3e5,dir:e.g.dir,score:e.g.score,lot:runs({exit:'mix'},e.g),news:e.g.why.some(w=>/news agrees/.test(w)),...r})}}
+  return out}
+const stat=a=>{const n=a.length,m=n?a.reduce((s,x)=>s+x.ret,0)/n:0,sd=n>1?Math.sqrt(a.reduce((s,x)=>s+(x.ret-m)**2,0)/(n-1)):0;return{n,h20:n?100*a.filter(x=>x.ret>=.17).length/n:0,h100:a.filter(x=>x.ret>=1).length,avg:m*100,win:n?100*a.filter(x=>x.ret>0).length/n:0,t:sd?m/(sd/Math.sqrt(n)):0,r:n?a.reduce((s,x)=>s+x.r,0)/n:0}};
+function judge(D){const all=D.SPY.days.map(d=>d.day),cut=all[Math.floor(all.length*.6)],grid=[];
+  for(const exit of['bank','mix','run'])for(const minScore of[60,70])for(const stopAtr of[.25,.4]){const tr=simulate(D,{minScore,stopAtr,exit},CFG.maxCost),a=tr.filter(x=>x.day<cut),b=tr.filter(x=>x.day>=cut);grid.push({params:{minScore,stopAtr,exit},train:stat(a),test:stat(b),tr})}
+  // pick on the older 60% only, then judge once on the newer 40%
+  const ok=grid.filter(g=>g.train.n>=40),best=(ok.length?ok:grid).slice().sort((a,b)=>b.train.t-a.train.t)[0],pass=best.train.avg>0&&best.test.n>=40&&best.test.avg>0&&best.test.t>=1.5;
+  const wn=best.tr.filter(x=>x.news),wo=best.tr.filter(x=>!x.news),big=simulate(D,best.params,0).filter(x=>x.day>=cut);
+  return{best:best.tr,pass,params:best.params,cut,from:all[0],to:all.at(-1),train:best.train,test:best.test,lotto:stat(best.tr.filter(x=>x.lot)),withNews:stat(wn),noNews:stat(wo),anyPrice:stat(big),grid:grid.map(g=>({params:g.params,train:g.train,test:g.test})),last:best.tr.slice(-40).map(({day,s,dir,score,ret,r,why})=>({day,s,dir,score,ret:Math.round(ret*1000)/10,r:Math.round(r*100)/100,why}))}}
+// did sweeps before the entry help? Call money against put money, since the trade side is not in the history
+async function sweepSplit(tr){if(!CFG.key)return{};const A=[],B=[];let bad=0;for(const x of tr.slice(-300)){try{const G=bursts(await sweepRows(x.s,x.at-30*60000,x.at));let c=0,p=0;for(const g of G)/\d{6}C\d{8}$/.test(g.sym)?c+=g.usd:p+=g.usd;if(c+p<50000)continue;const sh=(x.dir>0?c:p)/(c+p);if(sh>=.65)A.push(x);else if(sh<=.35)B.push(x)}catch(e){if(++bad===1)console.error('sweep history',e.message.replace(/apiKey=[^&\s]+/g,''));if(bad>=5)break}}
+  return{sweepWith:stat(A),sweepAgainst:stat(B)}}
+async function backtest(){const days=+(env.BT_DAYS||540),end=new Date(Date.now()-864e5).toISOString(),start=new Date(Date.now()-days*864e5).toISOString(),syms=[...new Set([...UNI,'SPY'])];
+  console.log('loading',syms.length,'stocks,',days,'days');const B=await multiBars(syms,start,end,true),W=await multiNews(syms.filter(s=>s!=='SPY'),start,end,true),D={};
+  for(const s of syms){const d=toDays(B[s]);if(d.length<40)continue;D[s]={days:d,ctx:d.map((_,k)=>dayCtx(d,k)),news:W[s]||[]}}
+  if(!D.SPY)throw new Error('no SPY data');const V=judge(D),Sx=await sweepSplit(V.best);delete V.best;const R={v:4,made:new Date().toISOString(),stocks:Object.keys(D).length-1,headlines:Object.values(W).reduce((s,x)=>s+x.length,0),spread:SPREAD,...V,...Sx};fs.writeFileSync('backtest.json',JSON.stringify(R,null,1));
+  const f=x=>`${x.n} trades, ${x.win.toFixed(0)}% winners, average ${x.avg>=0?'+':''}${x.avg.toFixed(1)}% per trade`;
+  const msg=[R.pass?'PASSED. The bot may now trade this setup by itself.':'NOT PROVEN. The bot will send alerts but no automatic orders.',`Period ${R.from} to ${R.to}, ${R.stocks} stocks, ${R.headlines} headlines`,`Older 60% (used to choose settings): ${f(R.train)}`,`Newer 40% (the real test): ${f(R.test)}`,`In that newer part, ${R.test.h20.toFixed(0)}% of trades reached +20% and ${R.test.h100} passed +100%`,`Lotto-type days: ${f(R.lotto)}`,`With matching news: ${f(R.withNews)}`,`Without: ${f(R.noNews)}`,`Newer 40%, any option price: ${f(R.anyPrice)}`,R.sweepWith?`Sweeps on its side: ${f(R.sweepWith)}`:'',R.sweepWith?`Sweeps against it: ${f(R.sweepAgainst)}`:'',`Settings: score ${R.params.minScore}+, stop ${R.params.stopAtr} of the daily range, ${R.params.exit==='bank'?'always sell at +20%':R.params.exit==='run'?'always let winners run':'sell at +20%, let lotto days run'}`,'Option prices are modeled, with 5% lost to the spread. Results are % of the option price.'].filter(Boolean).join('\n');
+  console.log(msg);await push('BACKTEST',msg,R.pass)}
+/* ---------- live side ---------- */
+let PREP=null,LISTED=null;
+async function prep(){const d=today();if(PREP&&PREP.d===d)return PREP;const syms=[...new Set([...UNI,'SPY'])],B=await multiBars(syms,new Date(Date.now()-40*864e5).toISOString()),m={};
+  for(const s of syms){const D=toDays(B[s]).filter(x=>x.day<d);D.push({});const c=dayCtx(D,D.length-1);if(c)m[s]=c}PREP={d,m};console.log('prepared',Object.keys(m).length,'stocks');return PREP}
+const holdSet=()=>{try{return new Set(fs.readFileSync('HOLD','utf8').toUpperCase().split(/[^A-Z]+/).filter(Boolean))}catch(e){return new Set()}};
+/* option sweeps: one order split across exchanges in the same instant (Massive unusual-trades, condition 219) */
+const SW={min:+(env.SWEEP_MIN_PREMIUM||200000),share:.75,mins:10};
+function bursts(rows){const g=[];for(const r of rows.filter(r=>(r.flags||[]).includes('iso')).sort((a,b)=>a.ticker<b.ticker?-1:a.ticker>b.ticker?1:a.sip_timestamp-b.sip_timestamp)){const t=r.sip_timestamp/1e6,l=g.at(-1),v=r.price*r.size*100;
+    if(l&&l.sym===r.ticker&&t-l.t1<=1000){l.t1=t;l.usd+=v;l.n+=r.size;l.ex.add(r.exchange);l.px=r.price}else g.push({sym:r.ticker,t0:t,t1:t,ts:r.sip_timestamp,usd:v,n:r.size,px:r.price,ex:new Set([r.exchange])})}return g}
+async function sweepRows(tk,from,to){const q={'ticker.gte':`O:${tk}2`,'ticker.lt':`O:${tk}3`,'sip_timestamp.gte':new Date(from).toISOString(),limit:10000,sort:'sip_timestamp.desc'};if(to)q['sip_timestamp.lt']=new Date(to).toISOString();return(await api('/options/v1/unusual-trades',q)).results||[]}
+async function sweeps(tk,mins=SW.mins,since=0){try{const G=bursts(await sweepRows(tk,Math.max(since,Date.now()-mins*60000))).filter(x=>x.usd>=20000).sort((a,b)=>b.usd-a.usd).slice(0,8);let up=0,dn=0;const L=[];
+    for(const x of G){const q=((await api(`/v3/quotes/${x.sym}`,{'timestamp.lte':new Date(x.t0).toISOString(),order:'desc',sort:'timestamp',limit:1})).results||[])[0];if(!q||!(q.bid_price>0)||!(q.ask_price>q.bid_price))continue;
+      const pos=(x.px-q.bid_price)/(q.ask_price-q.bid_price),call=/\d{6}C\d{8}$/.test(x.sym),side=pos>=.7?1:pos<=.3?-1:0;if(!side)continue;const d=call?side:-side;if(d>0)up+=x.usd;else dn+=x.usd;L.push({...x,d,side,call})}
+    const t=up+dn;return{ok:true,usd:t,up:t?up/t:.5,L,dir:t>=SW.min?(up/t>=SW.share?1:up/t<=1-SW.share?-1:0):0}}catch(e){console.error('sweeps',tk,e.message.replace(/apiKey=[^&\s]+/g,''));return{ok:false,usd:0,up:.5,L:[],dir:0}}}
+const sweepTxt=x=>{const m=/(\d{2})(\d{2})(\d{2})([CP])(\d{8})$/.exec(x.sym);return`${x.side>0?'bought':'sold'} ${x.n.toLocaleString()} of the ${fmtExp(`20${m[1]}-${m[2]}-${m[3]}`)} $${+m[5]/1000} ${m[4]==='C'?'Call':'Put'}, ${money(x.usd)}, ${agoTxt(x.t1)}`};
+const DAYK=['InPlay','Sweep'],isDay=p=>DAYK.includes(p.kind);
+const dayFull=()=>{const L=plans().filter(isDay);return L.length>=CFG.maxT||L.filter(p=>p.r!=null&&p.r<0).length>=CFG.maxL};
+async function scanInPlay(){const now=Date.now(),d=today();if(etMin(now)<CFG.start||etMin(now)>=846)return;const pr=await prep(),B=await multiBars(Object.keys(pr.m),new Date(now-9*36e5).toISOString()),X={};
+  for(const s in B){const D=toDays(B[s].filter(b=>b.t+3e5<=now)).at(-1);if(D&&D.day===d)X[s]=D}
+  const sd=spyDir(X.SPY&&X.SPY.T),hot=Object.keys(X).filter(s=>s!=='SPY').map(s=>({s,rv:X[s].ov/pr.m[s].avgOpen})).filter(x=>x.rv>=1.5).sort((a,b)=>b.rv-a.rv);
+  st.hot={d,L:hot.slice(0,12).map(x=>x.s)};if(!hot.length){console.log('in play: none');return}
+  const W=await multiNews(hot.slice(0,25).map(x=>x.s),new Date(Math.min(...hot.map(x=>pr.m[x.s].prevEnd))).toISOString()),get=s=>(W[s]||[]).filter(n=>n.t>=pr.m[s].prevEnd);
+  if(!st.sent['play'+d]){st.sent['play'+d]=1;saveSt();await push('STOCKS IN PLAY',hot.slice(0,6).map(x=>{const n=get(x.s).at(-1),c=X[x.s].c;return`${x.s} ${f2(c)} (${c>=pr.m[x.s].prevClose?'+':''}${((c/pr.m[x.s].prevClose-1)*100).toFixed(1)}%) opening volume ${x.rv.toFixed(1)}x${n?`\n  ${n.h.slice(0,90)}`:''}`}).join('\n')+'\nWaiting for a breakout with news and volume behind it. Not a buy signal yet.',true)}
+  const S=[];for(const{s}of hot){const g=readSetup(X[s].T,{...pr.m[s],news:get(s),spy:sd},P4()),b=X[s].T.at(-1);if(!g||now-(b.t+3e5)>4*60000)continue;console.log('setup',s,g.dir,g.score,g.why.join(' | '));if(g.ok)S.push({s,g,b})}
+  for(const{s,g,b}of S.sort((a,c)=>c.g.score-a.g.score)){const id=`${s}|play|${d}`;if(st.seen[id]||st.seen[`${s}|sweep|${d}`])continue;if(activePlans().some(isDay)||dayFull())break;st.seen[id]=1;saveSt();if(await openPlay(s,g,b))break}}
+async function scanSweeps(){const now=Date.now(),d=today();if(etMin(now)<CFG.start||etMin(now)>=846||!st.hot||st.hot.d!==d||!CFG.key||env.SWEEP==='0')return;if(activePlans().some(isDay)||dayFull())return;const pr=await prep();
+  for(const s of st.hot.L){const id=`${s}|sweep|${d}`;if(st.seen[id]||st.seen[`${s}|play|${d}`]||!pr.m[s])continue;const w=await sweeps(s);if(!w.dir)continue;const last=Math.max(...w.L.filter(x=>x.d===w.dir).map(x=>x.t1));if(now-last>4*60000)continue;
+    const T=(toDays((await multiBars([s],new Date(now-9*36e5).toISOString()))[s]).at(-1)||{});if(T.day!==d||T.T.length<7)continue;const b=T.T.at(-1);if(now-b.t>9*60000||spyDir(T.T)!==w.dir)continue;// price must be on the sweep's side of VWAP
+    st.seen[id]=1;saveSt();const big=w.L.filter(x=>x.d===w.dir)[0];
+    if(await openPlay(s,{dir:w.dir,kind:'Sweep',score:Math.round(100*(w.dir>0?w.up:1-w.up)),rvol:1,R:.4*pr.m[s].atr,why:[`${money(w.usd)} in sweeps in ${SW.mins} minutes, ${Math.round(100*(w.dir>0?w.up:1-w.up))}% ${w.dir>0?'bullish':'bearish'}`,`biggest: ${sweepTxt(big)}`,`${s} is ${w.dir>0?'above':'below'} VWAP on heavy opening volume`]},b,w))break}}
+function autoGate(p,o){if(!CFG.tp)return'';if(fs.existsSync('PAPER')||(p.kind==='InPlay'&&proven()))return autoBuy(p,o,'');
+  return p.kind==='Sweep'?'AUTO: no order. Sweep trades are paper only for now (needs the PAPER file).':'AUTO: no order. This setup has not passed the backtest.'}
+async function openPlay(tk,g,b,w){const kind=g.kind||'InPlay',sw=kind==='Sweep',TR=sw?3:T2R,E=b.c,D=g.dir,sig={dir:D,kind,score:g.score,entry:E,stop:E-D*g.R,t1:E+D*g.R,t2:E+D*TR*g.R,t:b.t,rvol:g.rvol,obvOk:true},nm=`${tk} ${D>0?'CALL':'PUT'}`;
+  const once=async(k,t,m)=>{k+=today();if(!st.sent[k]){st.sent[k]=1;saveSt();await push(t,m,false)}return false};
+  w=w||(CFG.key?await sweeps(tk,20):{ok:false,dir:0,usd:0,up:.5,L:[]});if(w.dir===-D)return once('flow'+tk,'NO TRADE',`Skipped ${nm}. Big option sweeps are going the other way (${money(w.usd)}).`);
+  const o=await pickContract(tk,sig);if(!o||o.none){console.log('no contract',nm,o&&o.none);return once('noc','NO CONTRACT',`Skipped ${nm}. No option passed the checks.\n${o&&o.none}\nOnly the first skip each day is sent.`)}
+  const p={tk,dir:D,kind,score:g.score,entry:E,stop:sig.stop,stop0:sig.stop,t1:sig.t1,t2:sig.t2,t:Date.now(),mode:!sw&&runs(P4(),g)?'run':'bank',paid:o.mid*(1+(o.sp??.05)/2),st:'open',r:null,opt:o};if(sw)p.until=Date.now()+60*60000;plans().push(p);saveSt();
+  const pf=proof(),au=await autoGate(p,o),n=o.qty,pc=x=>pctTxt(100*(x/o.mid-1));
+  await push(`BUY ${nm}`,[`${sw?'SWEEP TRADE: ':''}${o.label} (expires in ${o.dte} days)`,`Buy: ${n?`${n} contract${n>1?'s':''}`:'SKIP, one contract is over your limits,'} at about $${o.mid.toFixed(2)}, never above $${(o.mid*1.03).toFixed(2)}`,`Cost: about $${Math.round(o.mid*100*(n||1))}${o.sp!=null?` · spread ${Math.round(o.sp*100)}%`:' · check the live bid/ask'}`,
+    `Sell if ${tk} hits ${f2(p.stop)}: option about $${o.vs.toFixed(2)} (${pc(o.vs)})`,p.mode==='run'?`LOTTO DAY: no cap. Once it is up 30% the bot locks in at least +20% ($${(p.paid*1.2).toFixed(2)}) and follows it up. +100% would be $${(p.paid*2).toFixed(2)}`:`Sell all with a limit at $${(p.paid*1.2).toFixed(2)} (+20%)`,`Closes by ${ptTime(sw?p.until:closeMs()-15*60000)} PT today${sw?' if it has not reached the target':', unless you hold it'}`,
+    `Why, score ${g.score}: ${g.why.join('; ')}`,sw?'':w.ok?(w.usd?`Sweeps, last 20 min: ${money(w.usd)}, ${Math.round(100*w.up)}% bullish`:'Sweeps, last 20 min: none that show a side'):'Sweeps: no data',
+    sw?'Backtest: none. Sweep trades have no proof yet.':pf?`Backtest: ${pf.pass?'passed':'NOT PROVEN'}, ${pf.test.n} recent trades averaged ${pf.test.avg>=0?'+':''}${pf.test.avg.toFixed(1)}%`:'Backtest: not run yet',au].filter(Boolean).join('\n'),true);return true}
+// live bid of the contract we hold; ignored when the quote is missing or very wide
+async function optNow(p){if(!CFG.key||!p.opt||!p.opt.sym||!p.paid)return null;try{const r=(await api(`/v3/snapshot/options/${encodeURIComponent(p.tk)}/${p.opt.sym}`)).results||{},q=r.last_quote||{};return q.bid>0&&q.ask>q.bid&&(q.ask-q.bid)/((q.ask+q.bid)/2)<=.25?q.bid:null}catch(e){console.error('option price',e.message.replace(/apiKey=[^&\s]+/g,''));return null}}
+/* sell side: price and news every 20 seconds, sweeps every minute */
+const URGENT=/\b(halt(?:s|ed)?|offering|probe|investigat\w+|lawsuit|fraud|bankrupt\w*|recalls?|downgrad\w+|(?:cuts?|lowers?|slash\w*|withdraws?) (?:\w+ ){0,3}(?:outlook|guidance|forecast))\b/i;
+async function managePlays(){const L=activePlans().filter(isDay);if(!L.length)return;const hm=etMin(Date.now());if(hm<570)return;const held=holdSet();
+  const sn=await alp('/v2/stocks/snapshots',{symbols:[...new Set(L.map(p=>p.tk))].join(','),feed:'iex'}).catch(e=>{console.error('prices',e.message);return null});
+  for(const p of L){const D=p.dir,R=Math.abs(p.entry-p.stop0),x=sn&&(sn.snapshots||sn)[p.tk],lt=x&&x.latestTrade,fresh=lt&&Date.parse(lt.t)>p.t&&Date.now()-Date.parse(lt.t)<15*60000;if(fresh)p.px=lt.p;const px=p.px??p.entry,hold=held.has(p.tk);
+    if(p.day!==today()&&!p.held){await exitPlan(p,px,`This trade was still open after ${p.day}. Same-day trades should not stay open`);continue}
+    if(fresh){const m=x.minuteBar,mt=m?Date.parse(m.t):0,lo=mt>p.t?(D>0?Math.min(px,m.l):Math.max(px,m.h)):px,hi=mt>p.t?(D>0?Math.max(px,m.h):Math.min(px,m.l)):px;
+      if(D*((mt>(p.stopT||0)?lo:px)-p.stop)<=0){await exitPlan(p,px,p.stop===p.stop0?'Stop hit':D*(p.stop-p.entry)>0?'Trailing stop hit, profit locked in':'Breakeven stop hit');continue}
+      if(D*(hi-p.entry)>=1.5*R&&D*(p.entry-p.stop)>0){p.stop=p.entry;p.stopT=Date.now();saveSt();await push(`MOVE STOP ${p.tk}`,`${p.tk} reached ${f2(px)}. Move your stop to breakeven: ${p.tk} ${f2(p.entry)}.${p.auto?'\nAUTO: the bot sends the exit itself.':''}`,true)}}
+    const q=await optNow(p);if(q){const g=q/p.paid-1,pk=p.pk=Math.max(p.pk||0,g),fl=p.mode==='run'?floorOf(pk):null,T=x=>`${x>=0?'+':''}${Math.round(100*x)}%`;p.gain=g;
+      if(g<=-CFG.autoStop/100){await exitPlan(p,px,`Option stop: ${T(g)}, bid $${q.toFixed(2)}`);continue}
+      if(p.mode==='bank'&&g>=BANK){await exitPlan(p,px,`Profit target reached: option ${T(g)}, bid $${q.toFixed(2)}`);continue}
+      if(fl!=null&&g<=fl){await exitPlan(p,px,`Profit locked in: option ${T(g)}, best was ${T(pk)}`);continue}
+      const lv=pk>=1?Math.floor(pk):pk>=ARM?.3:0;if(p.mode==='run'&&lv>(p.lv||0)){p.lv=lv;saveSt();await push(`${lv>=1?'LOTTO':'PROFIT LOCKED'} ${p.tk} ${T(pk)}`,`Your ${p.opt.label} is up ${T(g)}, bid $${q.toFixed(2)}.\nIt sells if the option falls to $${(p.paid*(1+floorOf(pk))).toFixed(2)} (${T(floorOf(pk))}). No cap above.`,true)}}
+    if(hm>=CLOSE-15){if(hold){if(p.held!==today()){p.held=today();p.until=0;saveSt();await push(`HOLDING ${p.tk}`,`You asked to hold ${p.tk} overnight${p.opt?`: ${p.opt.label}`:''}.\nThe bot cannot sell while the market is closed, so a gap can jump past your stop.\nRemove ${p.tk} from the HOLD file and it closes tomorrow.`,false)}}else await exitPlan(p,px,'End of day. Same-day trades never stay open overnight');continue}
+    if(p.until&&!hold&&Date.now()>=p.until){await exitPlan(p,px,'Time is up for this quick trade');continue}
+    // news: every pass, about 20 seconds apart. One new headline against the trade is enough to sell
+    if(!p.newsSeen)p.newsSeen=[];const from=Math.max(p.t-120000,Date.now()-6*36e5),N=((await multiNews([p.tk],new Date(from).toISOString()).catch(e=>{console.error('live news',e.message);return{}}))[p.tk]||[]).filter(n=>n.t>=from&&!p.newsSeen.includes(n.h));
+    if(N.length){p.newsSeen=[...p.newsSeen,...N.map(n=>n.h)].slice(-30);saveSt();const bad=N.filter(n=>(D>0&&URGENT.test(n.h))||n.d===-D);if(bad.length){const b=bad.at(-1);await exitPlan(p,px,`News against the trade, ${agoTxt(b.t)}: ${b.h.slice(0,120)}`);continue}}
+    if(Date.now()-(p.nCk||p.t)<60000)continue;p.nCk=Date.now();
+    if(CFG.key&&env.SWEEP!=='0'){const w=await sweeps(p.tk,SW.mins,p.t);if(w.dir===-D)await exitPlan(p,px,`Big option sweeps turned against the trade (${money(w.usd)})`)}}
+  saveSt()}
+
 /* ---------- schedule ---------- */
 const etParts=()=>{const d=new Date(),wd=d.toLocaleDateString('en-US',{timeZone:'America/New_York',weekday:'short'}),hm=d.toLocaleTimeString('en-GB',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit'});return{wd,hm,weekday:!['Sat','Sun'].includes(wd)}};
 const cache=new Map();
 async function tick(){const {hm,weekday}=etParts();if(!weekday||!await marketOpen())return;const d=today(),end=`${String(Math.floor(CLOSE/60)).padStart(2,'0')}:${String(CLOSE%60).padStart(2,'0')}`;
   if(hm>='09:00'&&hm<'09:30'&&!st.sent['pre'+d]){st.sent['pre'+d]=1;saveSt();
-    const lines=[];for(const tk of CFG.watch){try{const B=closedOnly(await bars(tk));cache.set(tk,B);const r=analyze(B,TF[CFG.tf].swing);lines.push(`${tk} ${r.now.long>=r.now.short?'bull':'bear'} ${Math.max(r.now.long,r.now.short)}`)}catch(e){lines.push(`${tk} error`)}await sleep(300)}
-    const em=await loadEarnings().catch(()=>({})),up=CFG.watch.filter(t=>em[t]).map(t=>`${t} ${fmtExp(em[t][0])} (${em[t][1]})`);
-    await push('GOOD MORNING',`Bot is on. Watching ${CFG.watch.length} tickers on ${CFG.tf} charts.\nNew trades start at 7:00 AM PT.\nToday's rules: max ${CFG.maxT} trades, stop after ${CFG.maxL} losses.\nBias: ${lines.join(', ')}${up.length?`\nEarnings coming up: ${up.join(', ')}`:''}\nNo alert = no trade.`,true)}
+    const pf=proof(),au=!CFG.tp?'off, alerts only':fs.existsSync('STOP')?'stopped by the STOP file':fs.existsSync('PAPER')?'on, paper test':pf&&pf.pass?'on, backtest passed':'off until the backtest passes';
+    await push('GOOD MORNING',`Bot is on. Watching ${UNI.length} stocks for news, unusual volume, breakouts and option sweeps.\nNew trades: 7:00 to 11:05 AM PT. Everything closes the same day unless you hold it.\nProfit: sell at +20%, or lock +20% and let it run on a lotto day.\nDiscipline: ${CFG.maxT} trades, done after ${CFG.maxL} losses, one trade at a time, never twice in the same stock, never adds to a loser.\nAutomatic orders: ${au}\nNo alert = no trade.`,true)}
   if(hm>='16:05'&&hm<'16:30'&&!st.sent['eod'+d]){st.sent['eod'+d]=1;saveSt();const L=plans(),tot=L.filter(p=>p.r!=null).reduce((a,p)=>a+p.r,0);
     const X=lotBook(),lpl=X.reduce((a,x)=>a+(x.mult!=null?x.cost*(x.mult-1):-x.cost),0),lline=X.length?`\nLotto: ${X.length} ticket${X.length>1?'s':''}, $${lotUsed()} used, estimated ${lpl>=0?'+':'-'}$${Math.abs(Math.round(lpl))}`:'';
     await push('MARKET CLOSED',(L.length?`Today: ${L.length} trades\n${L.map(p=>`${p.tk} ${p.r==null?'still open':(p.r>0?'+':'')+p.r+'R'}`).join('\n')}\nTotal: ${tot>=0?'+':''}${tot.toFixed(2)}R`:'No trades today. Waiting was the right call.')+lline,true)}
   const scanDue=Date.now()-(st.lastScan||0)>=4*60000;if(scanDue&&hm>='08:00'&&hm<end)st.lastScan=Date.now();
   if(scanDue&&hm>='08:00'&&hm<'09:26'){try{await scanPremarket()}catch(e){console.error('Premarket',e.message)}}
   if(hm<'09:30'||hm>=end)return;
+  if(CFG.alpKey){try{await managePlays()}catch(e){console.error('manage',e.message)}
+    const pb=Math.floor((Date.now()-20000)/300000);if(hm>='10:00'&&pb!==st.playBucket){st.playBucket=pb;try{await scanInPlay()}catch(e){console.error('in play',e.message)}}
+    try{await scanSweeps()}catch(e){console.error('sweep scan',e.message)}}
   if(CFG.lotto&&CFG.key&&CFG.alpKey){try{await checkLotto()}catch(e){console.error('lotto check',e.message)}
     const lb=Math.floor((Date.now()-20000)/300000);if(hm>='10:05'&&hm<'13:30'&&lb!==st.lottoBucket){st.lottoBucket=lb;try{await scanLotto()}catch(e){console.error('lotto scan',e.message)}}}
   if(scanDue&&hm>='09:35'&&hm<'16:00'){try{await scanMovers()}catch(e){console.error('Movers',e.message)}}
   if(scanDue&&CFG.uoa&&hm>='09:45'&&hm<'16:10'){try{await scanUOA()}catch(e){console.error('UOA',e.message)}}
   const step=TF[CFG.tf].min*60000,bucket=CFG.tf==='1D'?(hm>='09:31'?d:-1):Math.floor((Date.now()-20000)/step);
   const newBar=bucket!==st.lastBucket&&bucket!==-1;
-  const openTk=new Set(activePlans().map(p=>p.tk));
-  for(const tk of new Set([...CFG.watch,...openTk])){if(!newBar&&!openTk.has(tk))continue;
+  const openTk=new Set(activePlans().filter(p=>!isDay(p)).map(p=>p.tk));
+  for(const tk of new Set([...(OLD?CFG.watch:[]),...openTk])){if(!newBar&&!openTk.has(tk))continue;
     try{const all=await bars(tk);cache.set(tk,all);await checkPlans(tk,all);
-      if(newBar&&CFG.watch.includes(tk)){const B=closedOnly(all);if(B.length<70)continue;const r=analyze(B,TF[CFG.tf].swing),s=r.sigs.at(-1);if(s&&s.i===B.length-1)await onSignal(tk,s)}}
+      if(OLD&&newBar&&CFG.watch.includes(tk)){const B=closedOnly(all);if(B.length<70)continue;const r=analyze(B,TF[CFG.tf].swing),s=r.sigs.at(-1);if(s&&s.i===B.length-1)await onSignal(tk,s)}}
     catch(e){console.error(tk,e.message)}await sleep(250)}
   if(newBar){st.lastBucket=bucket;saveSt()}}
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -519,12 +670,16 @@ if(process.argv.includes('--ping')){const L=['Signal bot is connected.'];
   if(CFG.alpKey){try{const m=await alp('/v1beta1/screener/stocks/movers',{top:3});L.push('Movers (Alpaca): OK, top gainer now '+((m.gainers||[])[0]?m.gainers[0].symbol+' '+m.gainers[0].percent_change.toFixed(1)+'%':'none'))}catch(e){L.push('Movers (Alpaca): ERROR '+e.message.slice(0,60))}
     try{const a=await alpTrade('/v2/assets',{status:'active',asset_class:'us_equity'});L.push('Pre-market scan (Alpaca): OK, '+a.length+' stocks')}catch(e){L.push('Pre-market scan (Alpaca): ERROR '+e.message.slice(0,60))}}
   else L.push('Alpaca keys: MISSING (no PUMPING/DUMPING/PREMARKET alerts)');
+  if(CFG.key)try{const r=await sweepRows('SPY',Date.now()-4*864e5);L.push(`Option sweeps: OK, ${bursts(r).length} loaded`)}catch(e){L.push('Option sweeps: ERROR '+e.message.replace(/apiKey=\S+/g,'').slice(0,60))}
+  if(CFG.alpKey)try{const n=await multiNews(['AAPL'],new Date(Date.now()-4*864e5).toISOString());L.push(`News: OK, ${n.AAPL.length} Apple headlines`)}catch(e){L.push('News: ERROR '+e.message.slice(0,60))}
+  {const p=proof();L.push(p?`Backtest: ${p.pass?'passed':'not proven'}`:'Backtest: not run yet');L.push(`Paper test file: ${fs.existsSync('PAPER')?'yes':'no'}`)}
   try{const j=await api('/v3/snapshot/options/SPY',{limit:20,'expiration_date.gte':ymd(new Date(Date.now()+7*864e5))}),R=j.results||[],q=R.find(x=>x.last_quote),tf=q&&(q.last_quote.timeframe||(q.underlying_asset||{}).timeframe||'');
     L.push(!q?'Options prices: DELAYED 15 min, no bid/ask on this plan':/DELAY/i.test(tf)?'Options prices: bid/ask OK but DELAYED':'Options prices: LIVE bid/ask')}catch(e){L.push('Options prices: ERROR '+e.message.slice(0,60))}
   if(!CFG.tp)L.push('Auto orders (TradersPost): OFF, no webhook secret');else if(!TP_OK)L.push('Auto orders (TradersPost): ERROR, the secret is not a TradersPost webhook link');
   else{let sym='SPY';try{const j=await api('/v3/snapshot/options/SPY',{limit:1,contract_type:'call','expiration_date.gte':ymd(new Date(Date.now()+7*864e5))});sym=occ(j.results[0].details.ticker)||sym}catch(e){}
     const t=await tpSend({ticker:sym,action:'buy',orderType:'limit',limitPrice:.01,quantity:1,test:true});L.push(t.ok?`Auto orders (TradersPost): OK, test signal accepted, no order placed`:`Auto orders (TradersPost): ERROR ${t.msg}`);L.push(`Auto limits: ${CFG.autoQty} contract, $${CFG.autoDay} a day`)}
   await push('TEST ALERT',L.join('\n'),true);process.exit(0)}
+if(process.argv.includes('--backtest')){if(!CFG.alpKey){console.error('Set ALPACA_KEY');process.exit(1)}await backtest();process.exit(0)}
 if(process.argv.includes('--test-buy')){CFG.tp='';// never sends an order
   const tk=process.argv[process.argv.indexOf('--test-buy')+1]||'SPY';const B=await bars(tk);const r=analyze(B,TF[CFG.tf].swing);const n=B.length-1,A=r.sigs.at(-1);
   const dir=A?A.dir:1,e=B[n].c,rr=1.5*(A?Math.abs(A.entry-A.stop)/1.5:e*.01);await onSignal(tk,{i:n,t:Date.now(),dir,kind:'Test',score:80,entry:e,stop:e-dir*rr,t1:e+dir*rr,t2:e+dir*2*rr,rvol:1.8,obvOk:true},true);process.exit(0)}
@@ -539,7 +694,7 @@ if(process.argv.includes('--loop')){// one run covers the whole session: checks 
   const end=Date.now()+5.75*3600e3;let lastSave=Date.now();console.log('All-day mode until',new Date(end).toISOString());
   while(Date.now()<end){const{hm,weekday}=etParts();if(!weekday||hm>='16:35')break;
     try{await tick()}catch(e){console.error(e)}saveSt();if(Date.now()-lastSave>5*60000){gitSave();lastSave=Date.now()}
-    await sleep(60000-(Date.now()%60000)+2000)}
+    const next=Date.now()+60000-(Date.now()%60000)+2000;while(Date.now()<next){await sleep(Math.min(20000,Math.max(0,next-Date.now())));if(next-Date.now()>5000&&CFG.alpKey&&st.cal&&st.cal.open&&etMin(Date.now())<CLOSE)try{await managePlays()}catch(e){console.error('manage',e.message)}}}
   saveSt();gitSave();process.exit(0)}
 if(process.argv.includes('--once')){await tick();saveSt();process.exit(0)}// GitHub Actions mode
 if(!CFG.topic&&!CFG.dry)console.warn('NTFY_TOPIC not set: alerts print to console only');
