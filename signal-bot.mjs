@@ -1,5 +1,5 @@
 // Signal Desk bot: runs the same rules as the app and pushes BUY / SELL HALF / SELL alerts to your phone.
-// v7: Backtest now tests SPY and QQQ option trades with real recorded prices. Live alerts are the same as v6.2.
+// v8: SPY and QQQ dip alert (paper), practice BUY signals, SPY and QQQ backtest.
 // v3.5: ready for live options data. Uses the live bid/ask when the plan sends it, and the test push says LIVE or DELAYED.
 // v3.3: option prices are moved from 15 minutes ago to now, using the live stock price.
 // v3.2: $500 account setup. Lower-priced stocks, 1 contract, $250 most per trade, one automatic trade open at a time, $100 planned loss a day.
@@ -641,7 +641,7 @@ const DAYK=['InPlay','Sweep'],isDay=p=>DAYK.includes(p.kind);
 const autoOn=()=>TP_OK&&!fs.existsSync('STOP')&&(fs.existsSync('PAPER')||proven()),lim=()=>autoOn()?{t:CFG.maxT,l:CFG.maxL}:{t:6,l:3};// alerts only: up to 6 a day, stop after 3 losses
 const dayFull=()=>{const L=plans().filter(isDay),m=lim();return L.length>=m.t||L.filter(p=>p.r!=null&&p.r<0).length>=m.l};
 const setups=()=>{const p=P4(),L=[p];if(p.or!==30)L.push({...p,or:30,from:0});if(p.or!==60||p.from)L.push({...p,or:60,from:0});return L};const ENTRY_END=()=>Math.min(906,CLOSE-54);
-async function scanInPlay(){const now=Date.now(),d=today();const PS=setups(),P=PS[0],rvOf=(x,m)=>Math.max(...PS.map(q=>{const a=q.or===5?m.av5:m.avgOpen;return a>0?(q.or===5?x.o5:x.ov)/a:0}));if(etMin(now)<Math.min(...PS.map(q=>570+q.or))||etMin(now)>=ENTRY_END())return;const pr=await prep(),B=await multiBars(Object.keys(pr.m),new Date(now-9*36e5).toISOString()),X={};
+async function scanInPlay(){if(fs.existsSync('NOBUY'))return;const now=Date.now(),d=today();const PS=setups(),P=PS[0],rvOf=(x,m)=>Math.max(...PS.map(q=>{const a=q.or===5?m.av5:m.avgOpen;return a>0?(q.or===5?x.o5:x.ov)/a:0}));if(etMin(now)<Math.min(...PS.map(q=>570+q.or))||etMin(now)>=ENTRY_END())return;const pr=await prep(),B=await multiBars(Object.keys(pr.m),new Date(now-9*36e5).toISOString()),X={};
   for(const s in B){const D=toDays(B[s].filter(b=>b.t+3e5<=now)).at(-1);if(D&&D.day===d)X[s]=D}
   const sd=spyDir(X.SPY&&X.SPY.T),hot=Object.keys(X).filter(s=>s!=='SPY').map(s=>({s,rv:rvOf(X[s],pr.m[s])})).filter(x=>x.rv>=P.rv).sort((a,b)=>b.rv-a.rv);
   st.hot={d,L:hot.slice(0,12).map(x=>x.s)};if(!hot.length){console.log('in play: none');return}
@@ -666,10 +666,10 @@ async function openPlay(tk,g,b,w){const kind=g.kind||'InPlay',sw=kind==='Sweep',
   const o=await pickContract(tk,sig);if(!o||o.none){console.log('no contract',nm,o&&o.none);return once('noc','NO CONTRACT',`Skipped ${nm}. No option passed the checks.\n${o&&o.none}\nOnly the first skip each day is sent.`)}
   const p={tk,dir:D,kind,or:g.or,score:g.score,entry:E,stop:sig.stop,stop0:sig.stop,t1:sig.t1,t2:sig.t2,t:Date.now(),mode:sw?'bank':P4().exit==='eod'?'eod':runs(P4(),g)?'run':'bank',paid:o.mid*(1+(o.sp??.05)/2),st:'open',r:null,opt:o};if(sw)p.until=Date.now()+60*60000;plans().push(p);saveSt();
   const pf=proof(),au=await autoGate(p,o),n=o.qty,pc=x=>pctTxt(100*(x/o.mid-1));
-  await push(`BUY ${nm}`,[`${sw?'SWEEP TRADE: ':''}${o.label} (expires in ${o.dte} days)`,`Buy: ${n?`${n} contract${n>1?'s':''}`:'SKIP, one contract is over your limits,'} at about $${o.mid.toFixed(2)}, never above $${(o.mid*1.03).toFixed(2)}`,`Cost: about $${Math.round(o.mid*100*(n||1))}${o.sp!=null?` · spread ${Math.round(o.sp*100)}%`:' · check the live bid/ask'}`,
+  await push(`BUY ${nm}${pf&&pf.pass?'':' (practice)'}`,[pf&&pf.pass?'':'PRACTICE SIGNAL. This setup lost money in testing, so do not use real money.',`${sw?'SWEEP TRADE: ':''}${o.label} (expires in ${o.dte} days)`,`Buy: ${n?`${n} contract${n>1?'s':''}`:'SKIP, one contract is over your limits,'} at about $${o.mid.toFixed(2)}, never above $${(o.mid*1.03).toFixed(2)}`,`Cost: about $${Math.round(o.mid*100*(n||1))}${o.sp!=null?` · spread ${Math.round(o.sp*100)}%`:' · check the live bid/ask'}`,
     `Sell if ${tk} hits ${f2(p.stop)}: option about $${o.vs.toFixed(2)} (${pc(o.vs)})`,p.mode==='run'?`LOTTO DAY: no cap. Once it is up 30% the bot locks in at least +20% ($${(p.paid*1.2).toFixed(2)}) and follows it up. +100% would be $${(p.paid*2).toFixed(2)}`:p.mode==='eod'?'No profit cap: sells at the stop, on bad news, or at the end of the day':`Sell all with a limit at $${(p.paid*1.2).toFixed(2)} (+20%)`,`Closes by ${ptTime(sw?p.until:closeMs()-15*60000)} PT today${sw?' if it has not reached the target':', unless you hold it'}`,
     `Why, score ${g.score}: ${g.why.join('; ')}`,sw?'':w.ok?(w.usd?`Sweeps, last 20 min: ${money(w.usd)}, ${Math.round(100*w.up)}% bullish`:'Sweeps, last 20 min: none that show a side'):'Sweeps: no data',
-    sw?'Backtest: none. Sweep trades have no proof yet.':pf?`Backtest: ${pf.pass?'passed':'NOT PROVEN'}, ${pf.test.n} recent trades averaged ${pf.test.avg>=0?'+':''}${pf.test.avg.toFixed(1)}%`:'Backtest: not run yet',au].filter(Boolean).join('\n'),true);return true}
+    sw?'Backtest: none. Sweep trades have no proof yet.':pf?`Backtest: ${pf.pass?'passed':'NOT PROVEN'}, ${pf.test.n} recent trades averaged ${pf.test.avg>=0?'+':''}${pf.test.avg.toFixed(1)}%`:'',au].filter(Boolean).join('\n'),true);return true}
 // live bid of the contract we hold; ignored when the quote is missing or very wide
 async function optNow(p){if(!CFG.key||!p.opt||!p.opt.sym||!p.paid)return null;try{const r=(await api(`/v3/snapshot/options/${encodeURIComponent(p.tk)}/${p.opt.sym}`)).results||{},q=r.last_quote||{};return q.bid>0&&q.ask>q.bid&&(q.ask-q.bid)/((q.ask+q.bid)/2)<=.25?q.bid:null}catch(e){console.error('option price',e.message.replace(/apiKey=[^&\s]+/g,''));return null}}
 /* sell side: price and news every 20 seconds, sweeps every minute */
@@ -695,19 +695,47 @@ async function managePlays(){const L=activePlans().filter(isDay);if(!L.length)re
     if(CFG.key&&env.SWEEP!=='0'){const w=await sweeps(p.tk,SW.mins,p.t);if(w.dir===-D)await exitPlan(p,px,`Big option sweeps turned against the trade (${money(w.usd)})`)}}
   saveSt()}
 
+/* ---------- dip alert: SPY and QQQ, same rules as the test. Alerts only, never sends an order ---------- */
+const DIPS=['SPY','QQQ'],dips=()=>st.dips=st.dips||[],dipBook=()=>st.dipBook=st.dipBook||[];
+const occTxt=o=>`${fmtExp(o.exp)} $${o.K} Call`;
+async function dipRead(tk){const D=(await alpBars(tk,'1D',420)).map(b=>({day:ymd(new Date(b.t)),c:b.c})).filter(b=>b.day<today()),j=await alp('/v2/stocks/snapshots',{symbols:tk,feed:'iex'}),x=(j.snapshots||j)[tk],lt=x&&x.latestTrade;
+  if(D.length<200||!lt||Date.now()-Date.parse(lt.t)>10*60000)throw new Error(`${tk}: ${D.length} days, no fresh price`);const h=[...D.slice(-220).map(b=>b.c),lt.p],avg=n=>h.slice(-n).reduce((a,b)=>a+b,0)/n;return{tk,D,p:lt.p,s200:avg(200),s5:avg(5),r:rsi(h,2).at(-1)}}
+const isDip=x=>x.p>x.s200&&x.r<10;
+async function dipContract(tk,p){const d=n=>ymd(new Date(Date.now()+n*864e5));let j=await api(`/v3/snapshot/options/${tk}`,{contract_type:'call','expiration_date.gte':d(18),'expiration_date.lte':d(25),'strike_price.gte':p.toFixed(2),'strike_price.lte':(p*1.09).toFixed(2),limit:250});const all=[...(j.results||[])];for(let k=0;j.next_url&&k<12;k++){j=await getUrl(j.next_url);all.push(...(j.results||[]))}
+  const R=all.map(r=>({sym:r.details.ticker,K:r.details.strike_price,exp:r.details.expiration_date,bid:(r.last_quote||{}).bid||0,ask:(r.last_quote||{}).ask||0,vol:(r.day||{}).volume||0,oi:r.open_interest||0})).filter(o=>o.bid>0&&o.ask>=.3&&o.ask<=2.5&&(o.ask-o.bid)/((o.ask+o.bid)/2)<=.15),gap=o=>Math.abs(dteDays(o.exp)-21);
+  return R.sort((a,b)=>gap(a)-gap(b)||a.K-b.K)[0]||null}// expiration nearest 21 days, then the closest strike that costs $250 or less
+const dipScore=()=>{const B=dipBook();return B.length?`Dip score: ${B.length} closed, ${Math.round(100*B.filter(x=>x.pnl>0).length/B.length)}% winners, ${B.reduce((a,x)=>a+x.pnl,0)>=0?'+':'-'}$${Math.abs(Math.round(B.reduce((a,x)=>a+x.pnl,0)))} total, 1 contract each`:'Dip score: no closed trades yet'};
+async function scanDip(){const m=etMin(Date.now()),d=today();if(m>=CLOSE-90&&m<CLOSE-15&&!st.sent['dipw'+d]){st.sent['dipw'+d]=1;saveSt();const L=[];for(const tk of DIPS){try{const x=await dipRead(tk);if(isDip(x)&&!dips().some(o=>o.tk===tk))L.push(`${tk} ${f2(x.p)}: 2-day RSI ${x.r.toFixed(0)}, above its 200-day average`)}catch(e){console.error('dip',e.message)}}
+    if(L.length)await push('DIP WATCH',`${L.join('\n')}\nThis could become a buy at ${ptTime(closeMs()-15*60000)} PT. Do not buy yet. The rule is checked again then.`,true)}
+  if(m<CLOSE-15)return;st.dipDone=st.dipDone||{};
+  for(const tk of DIPS){const k=tk+d;if(st.dipDone[k]>=1||(st.dipDone[k+'e']||0)>=8)continue;let x;try{x=await dipRead(tk)}catch(e){st.dipDone[k+'e']=(st.dipDone[k+'e']||0)+1;console.error('dip',e.message);continue}
+    const o=dips().find(q=>q.tk===tk);
+    if(o){const held=x.D.filter(b=>b.day>o.day).length+1;if(o.day<d&&(x.p>x.s5||held>=5)){let bid=null;try{const r=(await api(`/v3/snapshot/options/${tk}/${o.sym}`)).results||{};bid=(r.last_quote||{}).bid??null}catch(e){}
+        if(bid==null){st.dipDone[k+'e']=(st.dipDone[k+'e']||0)+1;if(st.dipDone[k+'e']<8)continue}
+        const pnl=bid==null?null:Math.round(100*(bid-o.paid)-1.5);st.dips=dips().filter(q=>q!==o);if(pnl!=null)dipBook().push({tk,sym:o.sym,day:o.day,out:d,paid:o.paid,bid,pnl});st.dipDone[k]=1;saveSt();
+        await push(`SELL DIP ${tk}`,[`Sell your ${tk} ${occTxt(o)} before ${ptTime(closeMs())} PT.`,bid==null?'No live price came through. Use a limit order near the bid.':`Limit: about $${bid.toFixed(2)} (you paid about $${o.paid.toFixed(2)})`,`Why: ${x.p>x.s5?`${tk} is back above its 5-day average`:'5 days are up'}, held ${held} day${held>1?'s':''}`,pnl==null?'':`Result: ${pnl>=0?'+':'-'}$${Math.abs(pnl)} per contract (${pnl>=0?'+':''}${Math.round(pnl/o.paid)}%)`,dipScore()].filter(Boolean).join('\n'),false)}else{st.dipDone[k]=1;saveSt()}continue}
+    if(isDip(x)){let c=null;try{c=await dipContract(tk,x.p)}catch(e){console.error('dip contract',e.message.replace(/apiKey=[^&\s]+/g,''))}
+      if(!c){st.dipDone[k+'e']=(st.dipDone[k+'e']||0)+1;if(st.dipDone[k+'e']>=8){st.dipDone[k]=1;saveSt();await push(`NO CONTRACT`,`${tk} made a dip signal, but no call under $250 had a fair price. Skip it.`,false)}continue}
+      dips().push({tk,sym:c.sym,K:c.K,exp:c.exp,paid:c.ask,day:d,px:x.p});st.dipDone[k]=1;saveSt();
+      await push(`BUY DIP ${tk} CALL (paper)`,[`${tk} ${occTxt(c)} (expires in ${dteDays(c.exp)} days)`,`Buy: 1 contract, limit $${c.ask.toFixed(2)}, before ${ptTime(closeMs())} PT`,`Bid $${c.bid.toFixed(2)}, ask $${c.ask.toFixed(2)} · volume ${c.vol.toLocaleString()} · open interest ${c.oi.toLocaleString()}`,`Cost and most you can lose: $${Math.round(c.ask*100)}`,`Sell: you will get SELL DIP when ${tk} closes back above its 5-day average (now ${f2(x.s5)}), or after 5 trading days`,`HOLDS OVERNIGHT. There is no stop, so a bad gap can take the whole $${Math.round(c.ask*100)}.`,`Why: 2-day RSI ${x.r.toFixed(0)}, ${tk} ${f2(x.p)} is above its 200-day average ${f2(x.s200)}`,'Test, Jan 2025 on: 40 trades, 50% winners, +$8 each. Not proven, so use paper money.',dipScore()].join('\n'),true)}
+    else{st.dipDone[k]=1;st.dipLast={...(st.dipLast||{}),[tk]:`${tk} 2-day RSI ${x.r.toFixed(0)}${x.p>x.s200?'':', below its 200-day average'}`};saveSt()}}
+  for(const k of Object.keys(st.dipDone))if(!k.includes(d))delete st.dipDone[k]}
+const dipLine=()=>{const o=dips();return o.length?`Dip trades open: ${o.map(q=>`${q.tk} ${occTxt(q)} from ${q.day.slice(5)}`).join(', ')}`:`No dip trade open.${st.dipLast?` ${Object.values(st.dipLast).join(', ')} (a dip needs under 10)`:''}`};
+
 /* ---------- schedule ---------- */
 const etParts=()=>{const d=new Date(),wd=d.toLocaleDateString('en-US',{timeZone:'America/New_York',weekday:'short'}),hm=d.toLocaleTimeString('en-GB',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit'});return{wd,hm,weekday:!['Sat','Sun'].includes(wd)}};
 const cache=new Map();
 async function tick(){const {hm,weekday}=etParts();if(!weekday||!await marketOpen())return;const d=today(),end=`${String(Math.floor(CLOSE/60)).padStart(2,'0')}:${String(CLOSE%60).padStart(2,'0')}`;
   if(hm>='09:00'&&hm<'09:30'&&!st.sent['pre'+d]){st.sent['pre'+d]=1;saveSt();
     const pf=proof(),au=!CFG.tp?'off, alerts only':fs.existsSync('STOP')?'stopped by the STOP file':paused()?`paused, ${paused()}`:fs.existsSync('PAPER')?'on, paper test':pf&&pf.pass?'on, backtest passed':'off until the backtest passes';
-    await push('GOOD MORNING',`Bot is on. Watching ${UNI.length} stocks. It only trades a breakout when the news and the 15-minute chart agree.\nSignals: ${P4().or===5?'6:40':'7:05'} AM to ${ptTime(Date.now()+(ENTRY_END()-1-etMin(Date.now()))*60000)} PT. Everything closes the same day unless you hold it.\nProfit: ${{bank:'sell at +20%',run:'lock in +20% and let winners run',eod:'let it run to the end of the day',mix:'sell at +20%, or lock +20% and run on a lotto day'}[P4().exit]}.\nDiscipline: up to ${lim().t} trades, done after ${lim().l} losses, one trade at a time, never twice in the same stock, never adds to a loser.\nAutomatic orders: ${au}\nNo alert = no trade.`,true)}
+    await push('GOOD MORNING',`Bot is on. Watching ${UNI.length} stocks. It only trades a breakout when the news and the 15-minute chart agree.\nSignals: ${P4().or===5?'6:40':'7:05'} AM to ${ptTime(Date.now()+(ENTRY_END()-1-etMin(Date.now()))*60000)} PT. Everything closes the same day unless you hold it.\nProfit: ${{bank:'sell at +20%',run:'lock in +20% and let winners run',eod:'let it run to the end of the day',mix:'sell at +20%, or lock +20% and run on a lotto day'}[P4().exit]}.\nDiscipline: up to ${lim().t} trades, done after ${lim().l} losses, one trade at a time, never twice in the same stock, never adds to a loser.\nAutomatic orders: ${au}\nBUY signals are practice. BUY DIP comes at ${ptTime(closeMs()-15*60000)} PT, only on dip days.\n${dipLine()}\nNo alert = no trade.`,true)}
   if(hm>='16:05'&&hm<'16:30'&&!st.sent['eod'+d]){st.sent['eod'+d]=1;saveSt();const L=plans(),tot=L.filter(p=>p.r!=null).reduce((a,p)=>a+p.r,0);
     const X=lotBook(),lpl=X.reduce((a,x)=>a+(x.mult!=null?x.cost*(x.mult-1):-x.cost),0),lline=X.length?`\nLotto: ${X.length} ticket${X.length>1?'s':''}, $${lotUsed()} used, estimated ${lpl>=0?'+':'-'}$${Math.abs(Math.round(lpl))}`:'';
-    await push('MARKET CLOSED',(L.length?`Today: ${L.length} trades\n${L.map(p=>`${p.tk} ${p.r==null?'still open':(p.r>0?'+':'')+p.r+'R'}`).join('\n')}\nTotal: ${tot>=0?'+':''}${tot.toFixed(2)}R`:'No trades today. Waiting was the right call.')+lline+(scoreLine()?'\n'+scoreLine():''),true)}
+    await push('MARKET CLOSED',(L.length?`Today: ${L.length} trades\n${L.map(p=>`${p.tk} ${p.r==null?'still open':(p.r>0?'+':'')+p.r+'R'}`).join('\n')}\nTotal: ${tot>=0?'+':''}${tot.toFixed(2)}R`:'No trades today. Waiting was the right call.')+lline+(scoreLine()?'\n'+scoreLine():'')+'\n'+dipLine()+(dipBook().length?'\n'+dipScore():''),true)}
   const scanDue=Date.now()-(st.lastScan||0)>=4*60000;if(scanDue&&hm>='08:00'&&hm<end)st.lastScan=Date.now();
   if(scanDue&&hm>='08:00'&&hm<'09:26'){try{await scanPremarket()}catch(e){console.error('Premarket',e.message)}}
   if(hm<'09:30'||hm>=end)return;
+  if(CFG.alpKey&&CFG.key)try{await scanDip()}catch(e){console.error('dip',e.message)}
   if(CFG.alpKey){try{await managePlays()}catch(e){console.error('manage',e.message)}
     const pb=Math.floor((Date.now()-20000)/300000);if(hm>='09:35'&&pb!==st.playBucket){st.playBucket=pb;try{await scanInPlay()}catch(e){console.error('in play',e.message)}}
     try{await scanSweeps()}catch(e){console.error('sweep scan',e.message)}}
