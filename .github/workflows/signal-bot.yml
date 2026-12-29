@@ -12,9 +12,13 @@ on:
         description: 'Run all day (checks every minute until the close)'
         type: boolean
         default: false
+      backtest:
+        description: 'Backtest the strategy (takes up to an hour, no trades)'
+        type: boolean
+        default: false
 permissions:
   contents: write
-concurrency: signal-bot
+concurrency: signal-bot${{ inputs.backtest && '-backtest' || '' }}
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -27,7 +31,7 @@ jobs:
         with:
           node-version: 20
       - name: Run bot
-        run: node signal-bot.mjs ${{ inputs.ping && '--ping' || ((github.event_name == 'schedule' || inputs.allday) && '--loop' || '--once') }}
+        run: node signal-bot.mjs ${{ inputs.backtest && '--backtest' || inputs.ping && '--ping' || ((github.event_name == 'schedule' || inputs.allday) && '--loop' || '--once') }}
         env:
           POLYGON_KEY: ${{ secrets.POLYGON_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
@@ -50,6 +54,7 @@ jobs:
         run: |
           git config user.name "signal-bot"
           git config user.email "signal-bot@users.noreply.github.com"
-          git add signal-bot-state.json 2>/dev/null || exit 0
+          git add backtest.json 2>/dev/null || true
+          git add signal-bot-state.json 2>/dev/null || true
           git commit -m "bot state" || exit 0
           git pull --rebase -q && git push -q
