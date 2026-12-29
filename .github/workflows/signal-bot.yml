@@ -18,6 +18,7 @@ on:
         default: false
 permissions:
   contents: write
+  actions: write
 concurrency: signal-bot${{ inputs.backtest && '-backtest' || '' }}
 jobs:
   run:
@@ -31,6 +32,7 @@ jobs:
         with:
           node-version: 20
       - name: Run bot
+        id: bot
         run: node signal-bot.mjs ${{ inputs.backtest && '--backtest' || inputs.ping && '--ping' || ((github.event_name == 'schedule' || inputs.allday) && '--loop' || '--once') }}
         env:
           POLYGON_KEY: ${{ secrets.POLYGON_KEY }}
@@ -58,3 +60,8 @@ jobs:
           git add signal-bot-state.json 2>/dev/null || true
           git commit -m "bot state" || exit 0
           git pull --rebase -q && git push -q
+      - name: Start the next run
+        if: steps.bot.outputs.chain == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run signal-bot.yml --repo ${{ github.repository }} --ref main -f allday=true
