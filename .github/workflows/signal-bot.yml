@@ -1,7 +1,8 @@
 name: signal-bot
 on:
   schedule:
-    - cron: '17,47 8-19 * * 1-5'
+    # many tries on purpose: GitHub can skip or delay any of them. The bot itself waits for 4:30 AM PT
+    - cron: '13,43 * * * 0-5'
   workflow_dispatch:
     inputs:
       ping:
@@ -16,10 +17,14 @@ on:
         description: 'Backtest the strategy (takes up to an hour, no trades)'
         type: boolean
         default: false
+      chart:
+        description: 'Send charts now: NVDA or SPY 715P. Type LEARN for the candle guide'
+        type: string
+        default: ''
 permissions:
   contents: write
   actions: write
-concurrency: signal-bot${{ inputs.backtest && '-backtest' || '' }}
+concurrency: signal-bot${{ inputs.backtest && '-backtest' || (inputs.chart || inputs.ping) && '-tool' || '' }}
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -33,8 +38,10 @@ jobs:
           node-version: 20
       - name: Run bot
         id: bot
-        run: node signal-bot.mjs ${{ inputs.backtest && '--backtest' || inputs.ping && '--ping' || ((github.event_name == 'schedule' || inputs.allday) && '--loop' || '--once') }}
+        run: node signal-bot.mjs ${{ inputs.backtest && '--backtest' || inputs.chart && '--chart' || inputs.ping && '--ping' || ((github.event_name == 'schedule' || inputs.allday) && '--loop' || '--once') }}
         env:
+          CHART: ${{ inputs.chart }}
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' && github.actor != 'github-actions[bot]' }}
           POLYGON_KEY: ${{ secrets.POLYGON_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
@@ -61,7 +68,7 @@ jobs:
           git commit -m "bot state" || exit 0
           git pull --rebase -q && git push -q
       - name: Start the next run
-        if: steps.bot.outputs.chain == '1'
+        if: ${{ always() && steps.bot.outputs.chain == '1' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run signal-bot.yml --repo ${{ github.repository }} --ref main -f allday=true
